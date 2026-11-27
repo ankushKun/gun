@@ -61,6 +61,21 @@ Durable Object classes are declared in `exports` (this replaces Wrangler
 - `/explorer.html` - graph explorer UI
 - `/health` - health check
 - `/api/e2e/*` - test hooks, only with `E2E_RESET_TOKEN` (reset, nodes, seed, system, legacy, migrate, budget, housekeep, rows, flush)
+- `/api/storage/purge` - delete souls outside `GUN_WRITE_PREFIXES` (POST, same auth as peer edits)
+
+## who can connect
+
+`ALLOWED_ORIGINS` (production: `https://ankush.one`, `https://www.ankush.one`,
+`https://gun.ankush.one`) is checked on `/gun` and the `/api/*` routes above.
+A browser on any other site is refused, and so is a client that sends no
+`Origin`, which is how another Gun peer would connect. The refusal points at
+[ankushKun/gun](https://github.com/ankushKun/gun) so they can host their own peer.
+Puts and gets are
+limited to `GUN_WRITE_PREFIXES` (`ankush-one`: the site's chat, Paint,
+Guestbook, and live presence). The first boot after that list is set deletes
+every other soul. `Authorization: Bearer $PEERS_EDIT_TOKEN` is the way in for
+scripts. The local worker is exempt while its host is localhost, and tests
+leave both lists empty.
 
 ## live souls (memory only)
 

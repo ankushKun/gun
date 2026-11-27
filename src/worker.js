@@ -4,8 +4,20 @@ const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-  "access-control-allow-headers": "content-type",
+  "access-control-allow-headers": "content-type, authorization, x-e2e-token",
 };
+
+const OWN_PEER_REPO = "https://github.com/ankushKun/gun";
+// WebSocket close reasons are capped at 123 bytes, so this stays short.
+const OWN_PEER_HINT = `Host your own Gun peer: ${OWN_PEER_REPO}`;
+const SOUL_BLOCKED_ERR = `soul not allowed. ${OWN_PEER_HINT}`;
+
+function originBlocked() {
+  return json(
+    { error: "origin not allowed", message: OWN_PEER_HINT, repo: OWN_PEER_REPO },
+    { status: 403 },
+  );
+}
 
 const THROUGHPUT_MAX_POINTS = 60;
 // ponytail: sample on /api/stats (15s dashboard poll; any gap of 4.5s or more makes a point), not a 1Hz DO alarm (~86k req/day).
@@ -409,6 +421,96 @@ function prefixUpperBound(prefix) {
   return prefix.slice(0, -1) + String.fromCharCode(last + 1);
 }
 
+/** Comma-separated env values. Empty and missing both mean "not configured". */
+function parseCsvList(value) {
+  if (typeof value !== "string") {
+    return [];
+  }
+  return value.split(",").map((part) => part.trim()).filter(Boolean);
+}
+
+/** True when no write prefixes are configured, or `soul` is one of them or under it. */
+function soulInPrefixes(soul, prefixes) {
+  if (!prefixes?.length) {
+    return true;
+  }
+  return typeof soul === "string" && prefixes.some((prefix) => soul === prefix || soul.startsWith(`${prefix}/`));
+}
+
+/**
+ * Narrow a soul listing to the write allowlist.
+ * A single configured prefix becomes the listing prefix, so the index range stays on the primary key.
+ */
+function constrainSoulPrefix(prefix, allowed) {
+  if (!allowed.length) {
+    return { prefix, empty: false };
+  }
+  if (!prefix) {
+    return allowed.length === 1 ? { prefix: allowed[0], empty: false } : { prefix, empty: false };
+  }
+  if (allowed.some((item) => prefix === item || prefix.startsWith(`${item}/`))) {
+    return { prefix, empty: false };
+  }
+  const narrowed = allowed.filter((item) => item === prefix || item.startsWith(`${prefix}/`));
+  if (narrowed.length === 1) {
+    return { prefix: narrowed[0], empty: false };
+  }
+  return { prefix, empty: true };
+}
+
+/** Browser Origin check. An empty allowlist leaves the peer open (local dev and tests). */
+function originAllowed(request, allowedOrigins) {
+  if (!allowedOrigins.length) {
+    return true;
+  }
+  return allowedOrigins.includes(request.headers.get("origin") || "");
+}
+
+function bearerMatches(request, env) {
+  const token = env?.PEERS_EDIT_TOKEN;
+  if (!token) {
+    return false;
+  }
+  const auth = request.headers.get("authorization") || "";
+  return auth === `Bearer ${token}` || auth === token;
+}
+
+function localWorkerHost(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+
+/**
+ * Production: browser Origin must be listed, or the request must carry PEERS_EDIT_TOKEN.
+ * A missing Origin (another Gun peer, curl) is refused. The local worker host is exempt.
+ */
+function requestAllowed(request, env) {
+  const allowed = parseCsvList(env?.ALLOWED_ORIGINS);
+  if (!allowed.length) {
+    return true;
+  }
+  if (localWorkerHost(new URL(request.url).hostname)) {
+    return true;
+  }
+  if (bearerMatches(request, env)) {
+    return true;
+  }
+  return originAllowed(request, allowed);
+}
+
+function isPeerPath(pathname) {
+  return (
+    pathname === "/api/stats" ||
+    pathname === "/api/peers" ||
+    pathname === "/api/peers/verify" ||
+    pathname === "/api/peers/reconnect" ||
+    pathname.startsWith("/api/e2e/") ||
+    pathname === "/api/storage" ||
+    pathname.startsWith("/api/storage/") ||
+    pathname.startsWith("/api/graph/") ||
+    pathname === "/gun"
+  );
+}
+
 /** WHERE fragments for soul prefix / substring filters; range keeps prefix on the primary key. */
 function soulFilterSql(prefix, query) {
   const clauses = [];
@@ -434,6 +536,9 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
+      if (isPeerPath(url.pathname) && !requestAllowed(request, env)) {
+        return originBlocked();
+      }
       return new Response(null, { headers: JSON_HEADERS });
     }
 
@@ -441,16 +546,10 @@ export default {
       return json({ status: "healthy", timestamp: Date.now() });
     }
 
-    if (
-      url.pathname === "/api/stats" ||
-      url.pathname === "/api/peers" ||
-      url.pathname === "/api/peers/verify" ||
-      url.pathname === "/api/peers/reconnect" ||
-      url.pathname.startsWith("/api/e2e/") ||
-      url.pathname === "/api/storage" ||
-      url.pathname.startsWith("/api/graph/") ||
-      url.pathname === "/gun"
-    ) {
+    if (isPeerPath(url.pathname)) {
+      if (!requestAllowed(request, env)) {
+        return originBlocked();
+      }
       return routeToPeerObject(request, env);
     }
 
@@ -901,9 +1000,111 @@ export class GunPeerObject {
       await this.syncGraphNodeCountIfNeeded();
       await this.loadThroughput();
       await this.loadPeerList();
+      await this.purgeUnlistedOnce();
     });
+    this.dropUnlistedSockets();
     await this.syncRemoteMesh();
     await this.scheduleAlarm();
+  }
+
+  writePrefixes() {
+    return parseCsvList(this.env?.GUN_WRITE_PREFIXES);
+  }
+
+  soulAllowed(soul) {
+    return soulInPrefixes(soul, this.writePrefixes());
+  }
+
+  /** Close hibernated sockets opened before the origin allowlist, or from an origin that is not listed. */
+  dropUnlistedSockets() {
+    const allowed = parseCsvList(this.env?.ALLOWED_ORIGINS);
+    if (!allowed.length) {
+      return;
+    }
+    for (const ws of this.state.getWebSockets()) {
+      let attachment = {};
+      try {
+        attachment = ws.deserializeAttachment() || {};
+      } catch {
+        attachment = {};
+      }
+      if (attachment.localWorker || allowed.includes(attachment.origin || "")) {
+        continue;
+      }
+      try {
+        ws.close(1008, OWN_PEER_HINT);
+      } catch {
+        // already closed
+      }
+    }
+  }
+
+  /**
+   * Delete stored souls outside the write allowlist once per prefix list.
+   * Runs on boot so strangers' data cannot sit on the node until someone calls purge.
+   */
+  async purgeUnlistedOnce() {
+    const prefixes = this.writePrefixes();
+    if (!prefixes.length) {
+      return { skipped: true };
+    }
+    const key = prefixes.slice().sort().join(",");
+    const marker = await this.kvGet("unlistedPurged");
+    if (marker?.prefixes === key) {
+      return { skipped: true };
+    }
+    const result = await this.purgeExcept(prefixes);
+    await this.kvPut("unlistedPurged", { prefixes: key, at: Date.now(), deleted: result.deleted });
+    return result;
+  }
+
+  /** SQL, write-behind, memory, and legacy KV: drop every soul the write allowlist does not name. */
+  async purgeExcept(prefixes) {
+    await this.flushDirty();
+    let deleted = 0;
+    for (const row of this.sqlAll("SELECT soul FROM nodes")) {
+      if (soulInPrefixes(row.soul, prefixes)) {
+        continue;
+      }
+      this.sqlRun("DELETE FROM nodes WHERE soul = ?", row.soul);
+      this.nodeCache.delete(row.soul);
+      this.dirty.delete(row.soul);
+      deleted += 1;
+    }
+    for (const soul of [...this.dirty.keys()]) {
+      if (!soulInPrefixes(soul, prefixes)) {
+        this.dirty.delete(soul);
+      }
+    }
+    for (const soul of [...this.ephemeral.entries.keys()]) {
+      if (!soulInPrefixes(soul, prefixes)) {
+        this.ephemeral.delete(soul);
+      }
+    }
+
+    let startAfter;
+    for (let pageNo = 0; pageNo < 40; pageNo += 1) {
+      const page = await this.kvList({ prefix: "node:", limit: 128, ...(startAfter ? { startAfter } : {}) });
+      const drop = [];
+      for (const key of page.keys()) {
+        startAfter = key;
+        const soul = key.slice("node:".length);
+        if (!soulInPrefixes(soul, prefixes)) {
+          drop.push(key);
+        }
+      }
+      if (drop.length) {
+        await this.kvDelete(drop);
+        deleted += drop.length;
+      }
+      if (page.size < 128) {
+        break;
+      }
+    }
+
+    this.stats.graphNodes = this.sqlAll("SELECT COUNT(*) AS n FROM nodes")[0].n;
+    await this.persistStats();
+    return { ok: true, deleted, kept: this.stats.graphNodes };
   }
 
   async loadHousekeeping() {
@@ -1041,7 +1242,7 @@ export class GunPeerObject {
     const page = await this.kvList({ prefix: "node:", limit });
     for (const [key, node] of page) {
       const soul = key.slice("node:".length);
-      if (!node || typeof node !== "object" || this.ephemeral.matches(soul)) {
+      if (!node || typeof node !== "object" || this.ephemeral.matches(soul) || !this.soulAllowed(soul)) {
         continue;
       }
       // DO NOTHING: a newer copy may already be in SQL from a put during migration.
@@ -1147,10 +1348,14 @@ export class GunPeerObject {
 
   async fetch(request) {
     await this.ready();
+    this.dropUnlistedSockets();
     // Socket upgrades and HTTP calls are one Durable Object request each.
     this.countRequests({ requests: 1 });
 
     const url = new URL(request.url);
+    if (!requestAllowed(request, this.env)) {
+      return originBlocked();
+    }
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: JSON_HEADERS });
     }
@@ -1203,6 +1408,24 @@ export class GunPeerObject {
         return authError;
       }
       return json(await this.e2eReset());
+    }
+
+    if (url.pathname === "/api/storage/purge" && request.method === "POST") {
+      const authError = editAuthError(request, this.env);
+      if (authError) {
+        return authError;
+      }
+      const prefixes = this.writePrefixes();
+      if (!prefixes.length) {
+        return json({ ok: false, error: "write prefixes are not set" }, { status: 400 });
+      }
+      const result = await this.purgeExcept(prefixes);
+      await this.kvPut("unlistedPurged", {
+        prefixes: prefixes.slice().sort().join(","),
+        at: Date.now(),
+        deleted: result.deleted,
+      });
+      return json(result);
     }
 
     if (url.pathname.startsWith("/api/e2e/")) {
@@ -1261,7 +1484,7 @@ export class GunPeerObject {
 
     if (url.pathname === "/gun") {
       if (request.headers.get("upgrade") === "websocket") {
-        return this.handleWebSocket();
+        return this.handleWebSocket(request);
       }
 
       if (request.method === "POST") {
@@ -1316,13 +1539,20 @@ export class GunPeerObject {
     };
   }
 
-  async handleWebSocket() {
+  async handleWebSocket(request) {
+    const allowed = parseCsvList(this.env?.ALLOWED_ORIGINS);
+    const origin = request.headers.get("origin") || "";
+    const localWorker = localWorkerHost(new URL(request.url).hostname);
+    if (allowed.length && !localWorker && !allowed.includes(origin)) {
+      return originBlocked();
+    }
+
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
     // Hibernation API: DO can sleep while clients stay connected (cuts free-tier duration).
     this.state.acceptWebSocket(server);
-    server.serializeAttachment({ id: crypto.randomUUID() });
+    server.serializeAttachment({ id: crypto.randomUUID(), origin, localWorker });
     // Browsers configured with this relay never send a dam hi; connecting is their
     // hi, so a slow day is announced as soon as the socket is accepted.
     if (this.loadStage !== "ok") {
@@ -1337,6 +1567,22 @@ export class GunPeerObject {
 
   async webSocketMessage(ws, message) {
     await this.ready();
+    this.dropUnlistedSockets();
+    let attachment = {};
+    try {
+      attachment = ws.deserializeAttachment() || {};
+    } catch {
+      attachment = {};
+    }
+    const allowed = parseCsvList(this.env?.ALLOWED_ORIGINS);
+    if (allowed.length && !attachment.localWorker && !allowed.includes(attachment.origin || "")) {
+      try {
+        ws.close(1008, OWN_PEER_HINT);
+      } catch {
+        // already closed
+      }
+      return;
+    }
     this.countRequests({ frames: 1 });
     try {
       await this.handleRawMessage(message, ws);
@@ -1408,10 +1654,12 @@ export class GunPeerObject {
       if (message.put && typeof message.put === "object") {
         const id = typeof message["#"] === "string" && message["#"] ? message["#"] : null;
         let refused = [];
+        let blocked = [];
         // Duplicate ids are mesh echoes of a put we already merged and relayed.
         if (!id || !this.markSeen(id)) {
           const merge = await this.mergeGraph(message.put);
           refused = merge.refused;
+          blocked = merge.blocked;
           if (Object.keys(merge.changed).length) {
             this.relayPut(merge.changed, sender, id);
           }
@@ -1420,7 +1668,9 @@ export class GunPeerObject {
             await this.flushDirty();
           }
         }
-        if (refused.length) {
+        if (blocked.length) {
+          replies.push({ "@": message["#"], err: SOUL_BLOCKED_ERR, repo: OWN_PEER_REPO });
+        } else if (refused.length) {
           replies.push({ "@": message["#"], err: `${this.budgetRefusal("writes")} (${refused.length} not stored)` });
         } else {
           replies.push({ "@": message["#"], ok: 1 });
@@ -1537,14 +1787,20 @@ export class GunPeerObject {
   /**
    * Merge a put graph. `changed` holds only the souls whose node actually changed
    * (what gets relayed); `refused` lists stored souls skipped because the row
-   * budget or a storage block does not allow writes right now.
+   * budget or a storage block does not allow writes right now. `blocked` lists
+   * souls outside the write allowlist, which are never stored or relayed.
    */
   async mergeGraph(graph) {
     const changed = {};
     const refused = [];
+    const blocked = [];
     const now = Date.now();
     for (const [soul, incomingNode] of Object.entries(graph)) {
       if (!incomingNode || typeof incomingNode !== "object") {
+        continue;
+      }
+      if (!this.soulAllowed(soul)) {
+        blocked.push(soul);
         continue;
       }
 
@@ -1592,7 +1848,7 @@ export class GunPeerObject {
       }
     }
 
-    return { changed, refused };
+    return { changed, refused, blocked };
   }
 
   markDirty(soul, node, json, { legacy = false, added = false } = {}) {
@@ -1891,10 +2147,15 @@ export class GunPeerObject {
       1,
       GRAPH_SOULS_MAX_LIMIT,
     );
-    const prefix = url.searchParams.get("prefix") || "";
+    let prefix = url.searchParams.get("prefix") || "";
     const query = (url.searchParams.get("q") || "").trim().toLowerCase();
     const sort = url.searchParams.get("sort") || "";
     const startCursor = url.searchParams.get("cursor") || undefined;
+    const constrained = constrainSoulPrefix(prefix, this.writePrefixes());
+    if (constrained.empty) {
+      return { souls: [], truncated: false };
+    }
+    prefix = constrained.prefix;
 
     if (sort === "updated") {
       return this.graphListSoulsByUpdated(limit, prefix, query);
@@ -1967,6 +2228,9 @@ export class GunPeerObject {
     if (!soul) {
       return { error: "soul required" };
     }
+    if (!this.soulAllowed(soul)) {
+      return { error: "soul not allowed", message: OWN_PEER_HINT, repo: OWN_PEER_REPO, soul };
+    }
 
     const entry = await this.loadNodeEntry(soul, { allowStorage: this.canUseStorage("explorer") });
     if (entry.deferred) {
@@ -2004,7 +2268,8 @@ export class GunPeerObject {
     );
     // ponytail: `list` returns the sidebar soul list from the same index read (explorer makes one call).
     const listLimit = clampInt(url.searchParams.get("list"), 0, 0, GRAPH_SOULS_MAX_LIMIT);
-    const prefix = url.searchParams.get("prefix") || "";
+    const constrained = constrainSoulPrefix(url.searchParams.get("prefix") || "", this.writePrefixes());
+    const prefix = constrained.prefix;
     const query = (url.searchParams.get("q") || "").trim().toLowerCase();
     const rootsParam = url.searchParams.get("roots") || "";
     let truncated = false;
@@ -2021,7 +2286,9 @@ export class GunPeerObject {
     }
 
     if (!seedSouls.length || listLimit) {
-      listed = this.graphListSoulsByUpdated(Math.max(maxNodes, listLimit), prefix, query);
+      listed = constrained.empty
+        ? { souls: [], truncated: false }
+        : this.graphListSoulsByUpdated(Math.max(maxNodes, listLimit), prefix, query);
     }
     if (!seedSouls.length) {
       seedSouls = listed.souls.slice(0, maxNodes).map((row) => row.soul);
@@ -2052,7 +2319,7 @@ export class GunPeerObject {
 
     while (queue.length > 0 && nodesMap.size < maxNodes) {
       const { soul, hop } = queue.shift();
-      if (nodesMap.has(soul)) {
+      if (nodesMap.has(soul) || !this.soulAllowed(soul)) {
         continue;
       }
 
@@ -2077,6 +2344,9 @@ export class GunPeerObject {
         if (!edgeKeys.has(key)) {
           edgeKeys.add(key);
           edges.push(edge);
+        }
+        if (!this.soulAllowed(edge.to)) {
+          continue;
         }
         if (hop < maxDepth) {
           if (!nodesMap.has(edge.to)) {
@@ -2124,6 +2394,9 @@ export class GunPeerObject {
 
     if (!soul) {
       return { "@": requestId, put: null, err: "soul required" };
+    }
+    if (!this.soulAllowed(soul)) {
+      return { "@": requestId, put: null, err: SOUL_BLOCKED_ERR, repo: OWN_PEER_REPO };
     }
 
     let entry;
@@ -2813,6 +3086,14 @@ export {
   nodeUpdated,
   nodeHasContent,
   nodeBytes,
+  parseCsvList,
+  soulInPrefixes,
+  constrainSoulPrefix,
+  originAllowed,
+  bearerMatches,
+  requestAllowed,
+  OWN_PEER_REPO,
+  OWN_PEER_HINT,
   clampInt,
   summarizeNodeFields,
   summarizeFieldValue,
@@ -2866,6 +3147,10 @@ if (typeof WebSocketPair !== "undefined" && typeof console !== "undefined" && co
   console.assert(isBlockedHost("127.0.0.1"), "blocks loopback");
   console.assert(isBlockedHost("10.0.0.5"), "blocks private ip");
   console.assert(normalizePeerUrl("relay.example.com").url.endsWith("/gun"), "normalizes gun path");
+  console.assert(soulInPrefixes("ankush-one/apps", ["ankush-one"]), "write prefix covers children");
+  console.assert(!soulInPrefixes("school_loop_v2_secret_2026_room", ["ankush-one"]), "write prefix refuses other apps");
+  console.assert(constrainSoulPrefix("school_loop", ["ankush-one"]).empty, "listing prefix outside the allowlist is empty");
+  console.assert(OWN_PEER_HINT.includes(OWN_PEER_REPO) && OWN_PEER_HINT.length < 123, "blocked clients get a short repo hint");
   console.assert(nodeOldestTimestamp({ _: { ">": { a: 5, b: 10 } } }) === 5, "oldest node timestamp");
   console.assert(
     extractGunRefs({ friend: { "#": "b" } }, "a").length === 1,
