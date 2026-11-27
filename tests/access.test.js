@@ -47,6 +47,8 @@ describe("peer allowlist", () => {
     expect(requestAllowed(req("https://gun.ankush.one/gun", { origin: "https://school.example" }), env)).toBe(false);
     expect(requestAllowed(req("https://gun.ankush.one/gun"), env)).toBe(false);
     expect(requestAllowed(req("https://gun.ankush.one/gun", { origin: "http://localhost:8787" }), env)).toBe(false);
+    expect(requestAllowed(req("https://gun.ankush.one/api/stats", { "sec-fetch-site": "same-origin" }), env)).toBe(true);
+    expect(requestAllowed(req("https://gun.ankush.one/api/stats", { "sec-fetch-site": "cross-site" }), env)).toBe(false);
   });
 
   it("exempts the local worker and a bearer token, not a localhost page on production", () => {

@@ -481,7 +481,9 @@ function localWorkerHost(hostname) {
 
 /**
  * Production: browser Origin must be listed, or the request must carry PEERS_EDIT_TOKEN.
- * A missing Origin (another Gun peer, curl) is refused. The local worker host is exempt.
+ * Firefox omits Origin on same-origin GET, so the dashboard is recognized by
+ * Sec-Fetch-Site instead. A client with neither (another Gun peer, curl) is refused.
+ * The local worker host is exempt.
  */
 function requestAllowed(request, env) {
   const allowed = parseCsvList(env?.ALLOWED_ORIGINS);
@@ -494,7 +496,11 @@ function requestAllowed(request, env) {
   if (bearerMatches(request, env)) {
     return true;
   }
-  return originAllowed(request, allowed);
+  if (originAllowed(request, allowed)) {
+    return true;
+  }
+  // Pages cannot set this header. Same-origin means the dashboard on this host.
+  return !request.headers.get("origin") && request.headers.get("sec-fetch-site") === "same-origin";
 }
 
 function isPeerPath(pathname) {

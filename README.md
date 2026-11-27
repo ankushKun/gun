@@ -68,7 +68,9 @@ Durable Object classes are declared in `exports` (this replaces Wrangler
 `ALLOWED_ORIGINS` (production: `https://ankush.one`, `https://www.ankush.one`,
 `https://gun.ankush.one`) is checked on `/gun` and the `/api/*` routes above.
 A browser on any other site is refused, and so is a client that sends no
-`Origin`, which is how another Gun peer would connect. The refusal points at
+`Origin`, which is how another Gun peer would connect. Same-origin dashboard
+requests with no `Origin` (Firefox GET) are allowed when `Sec-Fetch-Site` is
+`same-origin`. The refusal points at
 [ankushKun/gun](https://github.com/ankushKun/gun) so they can host their own peer.
 Puts and gets are
 limited to `GUN_WRITE_PREFIXES` (`ankush-one`: the site's chat, Paint,
