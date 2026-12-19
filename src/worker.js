@@ -2375,7 +2375,7 @@ export class GunPeerObject {
       graph.truncated ||= more.truncated;
       for (const node of added) {
         const parent = branches.get(node.soul);
-        if (parent) graph.edges.push({ from: parent, to: node.soul, field: node.soul.slice(parent.length + 1) });
+        if (parent) graph.edges.push({ from: parent, to: node.soul, field: node.soul.slice(parent.length + 1), path: true });
       }
     }
     return graph;

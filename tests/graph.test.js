@@ -166,7 +166,7 @@ describe("graph API", () => {
 
     const tree = await helpers.fetchSubgraph({ tree: "1" });
     expect(tree.nodes.map((n) => n.soul)).toEqual(expect.arrayContaining(["site", "site/apps", "site/apps/profiles", "site/apps/profiles/u1"]));
-    expect(tree.edges).toContainEqual(expect.objectContaining({ from: "site/apps", to: "site/apps/profiles", field: "profiles" }));
+    expect(tree.edges).toContainEqual({ from: "site/apps", to: "site/apps/profiles", field: "profiles", path: true });
   });
 
   it("falls back to a tree's recent souls when its root is not stored", async () => {
