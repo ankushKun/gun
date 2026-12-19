@@ -231,6 +231,22 @@ function nextUtcMidnight(now = Date.now()) {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
 }
 
+/**
+ * Budget rank at which `action` stops. With protected prefixes set, writes to any other
+ * soul stop at the first stage, so a public app cannot spend the protected site's rows.
+ */
+function storageCeiling(action, soul, protectedPrefixes) {
+  if (action === "write" && protectedPrefixes.length && !soulInPrefixes(soul, protectedPrefixes)) {
+    return 1;
+  }
+  return { explorer: 1, housekeeping: 1, write: 2, read: 3 }[action] ?? 3;
+}
+
+/** Rows eviction may delete: everything outside the protected prefixes. */
+function evictionCandidates(rows, protectedPrefixes) {
+  return protectedPrefixes.length ? rows.filter((row) => !soulInPrefixes(row.soul, protectedPrefixes)) : rows;
+}
+
 /** Where the daily row budget stands: stage name, rank (0 = ok) and fraction used. */
 function budgetStage(budget, limits) {
   const fraction = Math.max(
@@ -458,12 +474,17 @@ function constrainSoulPrefix(prefix, allowed) {
   return { prefix, empty: true };
 }
 
+/** Whether a listed origin (or "*", any browser) covers `origin`. A missing Origin never matches. */
+function originListed(origin, allowedOrigins) {
+  return Boolean(origin) && (allowedOrigins.includes("*") || allowedOrigins.includes(origin));
+}
+
 /** Browser Origin check. An empty allowlist leaves the peer open (local dev and tests). */
 function originAllowed(request, allowedOrigins) {
   if (!allowedOrigins.length) {
     return true;
   }
-  return allowedOrigins.includes(request.headers.get("origin") || "");
+  return originListed(request.headers.get("origin") || "", allowedOrigins);
 }
 
 function bearerMatches(request, env) {
@@ -868,12 +889,11 @@ export class GunPeerObject {
    * May this request spend storage rows on `action`?
    * explorer/housekeeping stop first, then writes to stored souls, then uncached reads.
    */
-  canUseStorage(action) {
+  canUseStorage(action, soul) {
     if (!this.storageHealth.ready) {
       return false;
     }
-    const ceiling = { explorer: 1, housekeeping: 1, write: 2, read: 3 }[action] ?? 3;
-    return this.budgetState().rank < ceiling;
+    return this.budgetState().rank < storageCeiling(action, soul, this.protectedPrefixes());
   }
 
   budgetRefusal(action) {
@@ -1013,6 +1033,10 @@ export class GunPeerObject {
     await this.scheduleAlarm();
   }
 
+  protectedPrefixes() {
+    return parseCsvList(this.env?.PROTECTED_PREFIXES);
+  }
+
   writePrefixes() {
     return parseCsvList(this.env?.GUN_WRITE_PREFIXES);
   }
@@ -1034,7 +1058,7 @@ export class GunPeerObject {
       } catch {
         attachment = {};
       }
-      if (attachment.localWorker || allowed.includes(attachment.origin || "")) {
+      if (attachment.localWorker || originListed(attachment.origin, allowed)) {
         continue;
       }
       try {
@@ -1549,7 +1573,7 @@ export class GunPeerObject {
     const allowed = parseCsvList(this.env?.ALLOWED_ORIGINS);
     const origin = request.headers.get("origin") || "";
     const localWorker = localWorkerHost(new URL(request.url).hostname);
-    if (allowed.length && !localWorker && !allowed.includes(origin)) {
+    if (allowed.length && !localWorker && !originListed(origin, allowed)) {
       return originBlocked();
     }
 
@@ -1581,7 +1605,7 @@ export class GunPeerObject {
       attachment = {};
     }
     const allowed = parseCsvList(this.env?.ALLOWED_ORIGINS);
-    if (allowed.length && !attachment.localWorker && !allowed.includes(attachment.origin || "")) {
+    if (allowed.length && !attachment.localWorker && !originListed(attachment.origin, allowed)) {
       try {
         ws.close(1008, OWN_PEER_HINT);
       } catch {
@@ -1831,7 +1855,7 @@ export class GunPeerObject {
         continue;
       }
 
-      if (!this.canUseStorage("write")) {
+      if (!this.canUseStorage("write", soul)) {
         refused.push(soul);
         continue;
       }
@@ -1960,7 +1984,7 @@ export class GunPeerObject {
 
   listGraphNodeCandidates() {
     // ponytail: full scan, but only when storage is past the eviction threshold
-    return this.sqlAll("SELECT soul, bytes FROM nodes ORDER BY oldest, soul");
+    return evictionCandidates(this.sqlAll("SELECT soul, bytes FROM nodes ORDER BY oldest, soul"), this.protectedPrefixes());
   }
 
   async evictOldGraphDataIfNeeded() {
@@ -3080,6 +3104,8 @@ export {
   dropRepeatedLinks,
   isGunLink,
   budgetStage,
+  storageCeiling,
+  evictionCandidates,
   parseEphemeralPrefixes,
   utcDay,
   prefixUpperBound,

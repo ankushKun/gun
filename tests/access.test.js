@@ -3,6 +3,8 @@ import {
   parseCsvList,
   soulInPrefixes,
   constrainSoulPrefix,
+  evictionCandidates,
+  storageCeiling,
   originAllowed,
   requestAllowed,
   OWN_PEER_REPO,
@@ -70,5 +72,36 @@ describe("peer allowlist", () => {
     expect(constrainSoulPrefix("ankush-one/apps", ["ankush-one"])).toEqual({ prefix: "ankush-one/apps", empty: false });
     expect(constrainSoulPrefix("school_loop_v2_secret_2026_room", ["ankush-one"]).empty).toBe(true);
     expect(constrainSoulPrefix("", [])).toEqual({ prefix: "", empty: false });
+  });
+});
+
+describe("public relay", () => {
+  const env = { ALLOWED_ORIGINS: "*" };
+
+  it("accepts a browser from any site and refuses clients with no Origin", () => {
+    expect(originAllowed(req("https://gun.ankush.one/gun", { origin: "https://someone.example" }), ["*"])).toBe(true);
+    expect(originAllowed(req("https://gun.ankush.one/gun"), ["*"])).toBe(false);
+    expect(requestAllowed(req("https://gun.ankush.one/gun", { origin: "https://someone.example" }), env)).toBe(true);
+    expect(requestAllowed(req("https://gun.ankush.one/gun"), env)).toBe(false);
+    expect(requestAllowed(req("https://gun.ankush.one/api/stats", { "sec-fetch-site": "same-origin" }), env)).toBe(true);
+  });
+
+  it("stops other people's writes at the first budget stage and the site's at writes-paused", () => {
+    const prefixes = ["ankush-one"];
+    expect(storageCeiling("write", "someone/app/messages", prefixes)).toBe(1);
+    expect(storageCeiling("write", "ankush-one/apps/irc/general/messages", prefixes)).toBe(2);
+    expect(storageCeiling("write", "someone/app/messages", [])).toBe(2);
+    expect(storageCeiling("read", "someone/app/messages", prefixes)).toBe(3);
+  });
+
+  it("never evicts protected souls", () => {
+    const rows = [
+      { soul: "ankush-one/apps/paint/d-2026-10-12/strokes", bytes: 10 },
+      { soul: "someone/old", bytes: 20 },
+      { soul: "ankush-one", bytes: 5 },
+      { soul: "ankush-one-extra", bytes: 7 },
+    ];
+    expect(evictionCandidates(rows, ["ankush-one"]).map((r) => r.soul)).toEqual(["someone/old", "ankush-one-extra"]);
+    expect(evictionCandidates(rows, [])).toHaveLength(4);
   });
 });

@@ -36,16 +36,14 @@ export default defineConfig(({ mode }) => {
 				STORAGE_EVICT_BYTES: bindings.text(String(test ? TEST_EVICT_BYTES : 536870912)),
 				// Presence-style souls (cursors, heartbeats, reactions) live in memory only.
 				EPHEMERAL_PREFIXES: bindings.text("ankush-one/live"),
-				// Browsers only. An empty list (tests) leaves the peer open. A Gun peer
-				// with no Origin is refused, so this relay is not an open mesh peer.
+				// Any browser ("*"). A Gun peer with no Origin is refused, so this relay is
+				// not an open mesh peer. An empty list (tests) leaves the peer open.
 				...(test
 					? {}
 					: {
-							ALLOWED_ORIGINS: bindings.text(
-								"https://ankush.one,https://www.ankush.one,https://gun.ankush.one",
-							),
-							// Souls the site actually writes: chat, Paint, Guestbook, live presence.
-							GUN_WRITE_PREFIXES: bindings.text("ankush-one"),
+							ALLOWED_ORIGINS: bindings.text("*"),
+							// ankush.one's souls are never evicted, and other writes pause first.
+							PROTECTED_PREFIXES: bindings.text("ankush-one"),
 						}),
 				// Free tier daily SQLite row limits; the object sheds load in stages before them.
 				ROWS_READ_DAILY_LIMIT: bindings.text("5000000"),
