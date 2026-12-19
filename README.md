@@ -128,7 +128,7 @@ counts every inbound frame as one request (`FRAME_RATIO`, default 1) plus one pe
 socket upgrade or HTTP call, against `REQUESTS_DAILY_LIMIT` (default 100000).
 At 70% it sends `{dam: "load", stage: "live-slow"}` to every socket, and again
 to each new socket as it connects; it sends `stage: "ok"` when the day rolls
-over. ankush.one stops its cursor stream and stretches presence beats to 60 s
+over. ankushkun.com stops its cursor stream and stretches presence beats to 60 s
 while it is slow. Once the Cloudflare dashboard shows how Free actually counts
 socket messages, set `FRAME_RATIO` to match. The dashboard polls every 15 s and
 shows the requests meter next to the row meters.
