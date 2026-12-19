@@ -130,6 +130,39 @@ describe("graph helpers", () => {
 });
 
 describe("graph API", () => {
+  it("loads the tree from the root of recently active souls, newest children first", async () => {
+    await helpers.resetPeerStorage();
+    const ts = Date.now();
+    const kids = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`k${String(i).padStart(2, "0")}`, { "#": `site/apps/paint/k${i}` }]));
+    await helpers.putGraphNodeCustom("site", { apps: { "#": "site/apps" } }, ts);
+    await helpers.putGraphNodeCustom("site/apps", { paint: { "#": "site/apps/paint" } }, ts);
+    await helpers.putGraphNodeCustom("site/apps/paint", kids, ts);
+    for (let i = 0; i < 12; i++) {
+      await helpers.putGraphNodeCustom(`site/apps/paint/k${i}`, { n: i }, ts + 1 + i);
+    }
+
+    const tree = await helpers.fetchSubgraph({ tree: "1", maxNodes: "50" });
+    const souls = tree.nodes.map((n) => n.soul);
+    expect(souls).toEqual(expect.arrayContaining(["site", "site/apps", "site/apps/paint"]));
+    const paint = tree.nodes.find((n) => n.soul === "site/apps/paint");
+    expect(paint.refs).toBe(12);
+    // Only the newest children of a node come along; the rest load when it is opened.
+    const loaded = souls.filter((soul) => soul.startsWith("site/apps/paint/"));
+    expect(loaded).toHaveLength(8);
+    expect(loaded).toContain("site/apps/paint/k11");
+    expect(loaded).not.toContain("site/apps/paint/k0");
+
+    const opened = await helpers.fetchSubgraph({ roots: "site/apps/paint", depth: "1" });
+    expect(opened.nodes.filter((n) => n.soul.startsWith("site/apps/paint/"))).toHaveLength(12);
+  });
+
+  it("falls back to a tree's recent souls when its root is not stored", async () => {
+    await helpers.resetPeerStorage();
+    await helpers.putGraphNodeCustom("loose/a/b", { v: 1 }, Date.now());
+    const tree = await helpers.fetchSubgraph({ tree: "1" });
+    expect(tree.nodes.map((n) => n.soul)).toContain("loose/a/b");
+  });
+
   it("returns linked subgraph from roots", async () => {
     await helpers.resetPeerStorage();
     const ts = Date.now();

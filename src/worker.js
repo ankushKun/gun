@@ -32,6 +32,10 @@ const GRAPH_SOULS_MAX_LIMIT = 500;
 const GRAPH_SUBGRAPH_DEFAULT_NODES = 200;
 const GRAPH_SUBGRAPH_MAX_NODES = 500;
 const GRAPH_SUBGRAPH_MAX_DEPTH = 2;
+// Tree view: walk down from each root, taking only a node's newest children so the
+// whole structure fits the node budget; the rest load when the node is opened.
+const GRAPH_TREE_CHILDREN = 8;
+const GRAPH_TREE_MAX_DEPTH = 32;
 const GRAPH_FIELD_PREVIEW_LEN = 80;
 const GRAPH_INSPECTOR_COLLAPSE_AT = 12;
 const GRAPH_INSPECTOR_MAP_PREVIEW = 15;
@@ -2277,6 +2281,7 @@ export class GunPeerObject {
     const prefix = constrained.prefix;
     const query = (url.searchParams.get("q") || "").trim().toLowerCase();
     const rootsParam = url.searchParams.get("roots") || "";
+    const tree = url.searchParams.get("tree") === "1" && !rootsParam && !query;
     let truncated = false;
     let listed = null;
     let seedSouls = rootsParam
@@ -2295,12 +2300,16 @@ export class GunPeerObject {
         ? { souls: [], truncated: false }
         : this.graphListSoulsByUpdated(Math.max(maxNodes, listLimit), prefix, query);
     }
-    if (!seedSouls.length) {
+    if (tree) {
+      seedSouls = await this.treeSeeds(listed.souls, allowStorage);
+    } else if (!seedSouls.length) {
       seedSouls = listed.souls.slice(0, maxNodes).map((row) => row.soul);
       truncated = listed.truncated || listed.souls.length > maxNodes;
     }
 
-    const subgraph = await this.buildSubgraph(seedSouls, depth, maxNodes, allowStorage);
+    const subgraph = tree
+      ? await this.buildSubgraph(seedSouls, GRAPH_TREE_MAX_DEPTH, maxNodes, allowStorage, GRAPH_TREE_CHILDREN)
+      : await this.buildSubgraph(seedSouls, depth, maxNodes, allowStorage);
     if (truncated) {
       subgraph.truncated = true;
     }
@@ -2312,7 +2321,27 @@ export class GunPeerObject {
     return json(subgraph);
   }
 
-  async buildSubgraph(seedSouls, maxDepth, maxNodes, allowStorage = true) {
+  /**
+   * The roots (first path segment) of recently active souls, most recent first. A root
+   * that is not stored is replaced by that tree's recent souls, so its data still shows.
+   */
+  async treeSeeds(rows, allowStorage) {
+    const trees = new Map();
+    for (const { soul } of rows) {
+      const root = soul.split("/")[0] || soul;
+      if (!trees.has(root)) trees.set(root, []);
+      trees.get(root).push(soul);
+    }
+    const seeds = [];
+    for (const [root, souls] of trees) {
+      const entry = await this.loadNodeEntry(root, { allowStorage });
+      if (nodeHasContent(entry.node)) seeds.push(root);
+      else seeds.push(...souls);
+    }
+    return seeds;
+  }
+
+  async buildSubgraph(seedSouls, maxDepth, maxNodes, allowStorage = true, childLimit = Infinity) {
     const nodesMap = new Map();
     const edges = [];
     const edgeKeys = new Set();
@@ -2335,16 +2364,23 @@ export class GunPeerObject {
       }
       visited.add(soul);
 
+      const refs = extractGunRefs(node, soul);
       nodesMap.set(soul, {
         soul,
         label: nodeLabel(node, soul),
         fields: nodePreviewFields(node),
         updated: nodeUpdated(node),
         bytes: nodeBytes(node),
+        refs: new Set(refs.map((edge) => edge.to)).size,
         ...(entry.ephemeral ? { ephemeral: true } : {}),
       });
 
-      for (const edge of extractGunRefs(node, soul)) {
+      // The newest children by Gun state, when only some of them are walked.
+      const states = node._?.[">"] || {};
+      const walked = refs.length > childLimit
+        ? refs.slice().sort((a, b) => (states[a.field] || 0) - (states[b.field] || 0)).slice(-childLimit)
+        : refs;
+      for (const edge of walked) {
         const key = `${edge.from}|${edge.field}|${edge.to}`;
         if (!edgeKeys.has(key)) {
           edgeKeys.add(key);
