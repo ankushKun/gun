@@ -157,6 +157,14 @@ writer passed a callback (`ok` on the wire) is written before its ack. Gets, the
 node inspector and the explorer listings read the buffer first;
 `/api/stats` shows `storage.pendingWrites`.
 
+## throughput
+
+The object hibernates between messages and loses its memory, so each socket
+counts its own messages and bytes in its WebSocket attachment, which survives
+hibernation. A closing socket's counts move into the stored totals (one row).
+`/api/stats` reports stored totals plus open sockets, and the dashboard turns
+the change between two polls into msg/s and B/s.
+
 ## persistence
 
 The old Node server used Gun Radisk with `file: "data"`. Cloudflare Workers do

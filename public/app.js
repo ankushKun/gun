@@ -2,10 +2,11 @@
 const GRAPH_MAX_POINTS = 20;
 const GRAPH_SAMPLE_MS = 15000;
 const GRAPH_WINDOW_MS = GRAPH_MAX_POINTS * GRAPH_SAMPLE_MS;
+const FIRST_RATE_MS = 3000;
 
 // Format bytes to human readable
 function formatBytes(bytes) {
-    if (bytes === 0) return '0 B';
+    if (bytes < 1) return bytes > 0 ? bytes.toFixed(2) + ' B' : '0 B';
     const k = 1024;
     const sizes = ['B', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
@@ -18,12 +19,12 @@ function formatTime(date) {
     return d.toTimeString().split(' ')[0];
 }
 
-// Format numbers with K suffix
-function formatNumberSmart(num) {
-    if (num >= 1000) {
-        return (num / 1000).toFixed(1) + 'K';
-    }
-    return num.toFixed(1);
+// A rate with enough digits that a quiet relay does not read as zero.
+function formatRate(num) {
+    if (num >= 1000) return (num / 1000).toFixed(1) + 'K';
+    if (num >= 10) return num.toFixed(0);
+    if (num >= 1) return num.toFixed(1);
+    return num > 0 ? num.toFixed(2) : '0';
 }
 
 const canvasLayout = new WeakMap();
@@ -52,12 +53,6 @@ function graphScale(values) {
     return peak * 1.15;
 }
 
-function rollingAverage(values, window = 5) {
-    const slice = values.slice(-window);
-    if (!slice.length) return 0;
-    return slice.reduce((a, b) => a + b, 0) / slice.length;
-}
-
 function sampleX(t, now, windowMs, width) {
     const start = now - windowMs;
     return Math.max(0, Math.min(width, ((t - start) / windowMs) * width));
@@ -70,18 +65,27 @@ function drawTimeSeries(ctx, samples, valueKey, baselineY, plotH, yMax, strokeSt
         const x = sampleX(samples[0].t, now, windowMs, width);
         const y = baselineY - (samples[0][valueKey] / yMax) * plotH;
         ctx.fillStyle = strokeStyle;
-        ctx.fillRect(Math.round(x), Math.round(y), 1, 1);
+        ctx.beginPath();
+        ctx.arc(x - 2, y, 2, 0, Math.PI * 2);
+        ctx.fill();
         return;
     }
 
     ctx.strokeStyle = strokeStyle;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let i = 0; i < samples.length; i++) {
-        const x = sampleX(samples[i].t, now, windowMs, width);
-        const y = baselineY - (samples[i][valueKey] / yMax) * plotH;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+    let pen = false;
+    for (const sample of samples) {
+        // A gap (tab hidden, poll failed) breaks the line instead of bridging it.
+        if (sample.gap) {
+            pen = false;
+            continue;
+        }
+        const x = sampleX(sample.t, now, windowMs, width);
+        const y = baselineY - (sample[valueKey] / yMax) * plotH;
+        if (pen) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+        pen = true;
     }
     ctx.stroke();
 }
@@ -111,18 +115,23 @@ function drawThroughputGraph(canvasId, samples, windowMs = GRAPH_WINDOW_MS) {
     ctx.fillStyle = v('graph-bg') || '#032221';
     ctx.fillRect(0, 0, width, height);
 
-    const visible = samples.filter((s) => s.t >= now - windowMs);
+    // Keep the sample just off the left edge so the line runs to it.
+    const visible = samples.filter((s, i) => s.t >= now - windowMs || samples[i + 1]?.t >= now - windowMs);
+    const rates = visible.filter((s) => !s.gap);
     const colors = graphPalette(graphStatus);
 
-    if (!visible.length) {
+    if (!rates.length) {
         ctx.font = '10px monospace';
         ctx.fillStyle = colors.msg;
-        ctx.fillText('0.0 msg/s · 0 B/s', pad, 15);
+        ctx.fillText('- msg/s', pad, 15);
+        ctx.fillStyle = colors.byte;
+        ctx.fillText('- B/s', pad, 28);
         return;
     }
 
-    const msgValues = visible.map((s) => s.msg);
-    const byteValues = visible.map((s) => s.byte);
+    const msgValues = rates.map((s) => s.msg);
+    const byteValues = rates.map((s) => s.byte);
+    const current = rates[rates.length - 1];
     const msgMax = graphScale(msgValues);
     const byteMax = graphScale(byteValues);
 
@@ -138,17 +147,37 @@ function drawThroughputGraph(canvasId, samples, windowMs = GRAPH_WINDOW_MS) {
 
     ctx.font = '10px monospace';
     ctx.fillStyle = colors.msg;
-    ctx.fillText(formatNumberSmart(rollingAverage(msgValues)) + ' msg/s avg', pad, 15);
+    ctx.fillText(formatRate(current.msg) + ' msg/s', pad, 15);
     ctx.fillStyle = colors.byte;
-    ctx.fillText(formatBytes(rollingAverage(byteValues)) + '/s avg', pad, 28);
+    ctx.fillText((current.byte < 1024 ? formatRate(current.byte) + ' B' : formatBytes(current.byte)) + '/s', pad, 28);
 }
 
-let lastGraph = { samples: [], windowMs: GRAPH_WINDOW_MS };
 let graphStatus = 'offline';
 
-function redrawThroughputGraph(samples, windowMs = GRAPH_WINDOW_MS) {
-    lastGraph = { samples, windowMs };
-    drawThroughputGraph('throughputGraph', samples, windowMs);
+// Rates come from how far the relay's message totals moved between two polls.
+const traffic = { samples: [], last: null };
+
+function recordTraffic(performance) {
+    const now = Date.now();
+    const totals = { t: now, msgs: performance.messagesProcessed || 0, bytes: performance.bytesTransferred || 0 };
+    const last = traffic.last;
+    traffic.last = totals;
+    if (!last) return;
+    if (now - last.t > GRAPH_SAMPLE_MS * 2.5) {
+        traffic.samples.push({ t: last.t, gap: true });
+    } else {
+        const seconds = (now - last.t) / 1000;
+        traffic.samples.push({
+            t: now,
+            msg: Math.max(0, totals.msgs - last.msgs) / seconds,
+            byte: Math.max(0, totals.bytes - last.bytes) / seconds,
+        });
+    }
+    traffic.samples = traffic.samples.filter((s) => s.t >= now - GRAPH_WINDOW_MS - GRAPH_SAMPLE_MS);
+}
+
+function redrawThroughputGraph() {
+    drawThroughputGraph('throughputGraph', traffic.samples, GRAPH_WINDOW_MS);
 }
 
 function setStatusLatency(ms) {
@@ -327,11 +356,9 @@ function updateStats(data, latencyMs) {
             updateStorage(data.storage);
         }
 
-        if (data.throughput?.samples) {
-            redrawThroughputGraph(
-                data.throughput.samples,
-                data.throughput.windowMs || GRAPH_WINDOW_MS
-            );
+        if (data.performance) {
+            recordTraffic(data.performance);
+            redrawThroughputGraph();
         }
 
         if (data.mesh && window.renderMeshStatus) {
@@ -362,7 +389,7 @@ async function fetchStats() {
         statusText.textContent = 'error';
         setStatusLatency(null);
         graphStatus = 'error';
-        redrawThroughputGraph(lastGraph.samples, lastGraph.windowMs);
+        redrawThroughputGraph();
     }
 }
 
@@ -370,20 +397,28 @@ function init() {
     const canvas = document.getElementById('throughputGraph');
     if (canvas && typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver(() => {
-            redrawThroughputGraph(lastGraph.samples, lastGraph.windowMs);
+            redrawThroughputGraph();
         });
         ro.observe(canvas);
     }
 
     let statsTimer = null;
+    let drawTimer = null;
+    let firstRateTimer = null;
     const startStatsPolling = () => {
         if (statsTimer != null) return;
         fetchStats();
+        // A second early poll gives the first rate in seconds instead of a full interval.
+        firstRateTimer = setTimeout(fetchStats, FIRST_RATE_MS);
         statsTimer = setInterval(fetchStats, GRAPH_SAMPLE_MS);
+        // Redrawn every second so the chart moves with the clock between polls.
+        drawTimer = setInterval(redrawThroughputGraph, 1000);
     };
     const stopStatsPolling = () => {
         if (statsTimer == null) return;
+        clearTimeout(firstRateTimer);
         clearInterval(statsTimer);
+        clearInterval(drawTimer);
         statsTimer = null;
     };
 
@@ -413,7 +448,7 @@ window.addEventListener('offline', () => {
     statusText.textContent = 'offline';
     setStatusLatency(null);
     graphStatus = 'offline';
-    redrawThroughputGraph(lastGraph.samples, lastGraph.windowMs);
+    redrawThroughputGraph();
 });
 
 // ponytail: self-check time-based graph x (5-minute window at 15s samples)

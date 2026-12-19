@@ -239,3 +239,21 @@ describe("housekeeping", () => {
     expect(stats.storage.housekeeping).toMatchObject({ ephemeralSweepDone: true, sweptRows: 3, tombstonesCollected: 1 });
   });
 });
+
+describe("traffic totals", () => {
+  it("keeps a closed socket's messages in the stored totals", async () => {
+    const before = (await helpers.readSystemKeys()).stats?.messagesProcessed ?? 0;
+    const socket = await openSocket();
+    for (let i = 0; i < 3; i++) {
+      await rpc(socket, getMessage("traffic/none"));
+    }
+    expect((await helpers.fetchStats()).performance.messagesProcessed).toBeGreaterThanOrEqual(before + 3);
+    socket.ws.close();
+    let stored = before;
+    for (let i = 0; i < 20 && stored < before + 3; i++) {
+      await settle(100);
+      stored = (await helpers.readSystemKeys()).stats?.messagesProcessed ?? 0;
+    }
+    expect(stored).toBeGreaterThanOrEqual(before + 3);
+  });
+});

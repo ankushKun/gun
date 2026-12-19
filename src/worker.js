@@ -19,11 +19,6 @@ function originBlocked() {
   );
 }
 
-const THROUGHPUT_MAX_POINTS = 60;
-// ponytail: sample on /api/stats (15s dashboard poll; any gap of 4.5s or more makes a point), not a 1Hz DO alarm (~86k req/day).
-const THROUGHPUT_SAMPLE_MS = 5000;
-const THROUGHPUT_WINDOW_MS = THROUGHPUT_MAX_POINTS * THROUGHPUT_SAMPLE_MS;
-const THROUGHPUT_GAP_MS = 120_000;
 const MESH_ALARM_MS = 5 * 60 * 1000;
 
 const MAX_MESH_PEERS = 20;
@@ -603,15 +598,6 @@ function withSecurityHeaders(response) {
   });
 }
 
-function pruneThroughputSamples(samples, now, windowMs = THROUGHPUT_WINDOW_MS, maxPoints = THROUGHPUT_MAX_POINTS) {
-  const cutoff = now - windowMs;
-  let pruned = samples.filter((s) => s.t >= cutoff);
-  if (pruned.length > maxPoints) {
-    pruned = pruned.slice(-maxPoints);
-  }
-  return pruned;
-}
-
 function normalizePeerUrl(raw) {
   if (typeof raw !== "string" || !raw.trim()) {
     return { ok: false, error: "url required" };
@@ -773,7 +759,6 @@ export class GunPeerObject {
     this.migration = { done: true, lastBatchAt: 0 };
     this.housekeeping = { ephemeralSweepDone: false, lastSweepAt: 0, sweptRows: 0, lastTombstoneGcAt: 0, tombstonesCollected: 0 };
     this.peerList = [];
-    this.throughput = { samples: [], lastMessages: 0, lastBytes: 0, lastSampleTime: 0 };
     this.initialized = null;
     this.ready().catch(() => {});
   }
@@ -1024,7 +1009,6 @@ export class GunPeerObject {
       await this.loadNodeMigration();
       await this.loadHousekeeping();
       await this.syncGraphNodeCountIfNeeded();
-      await this.loadThroughput();
       await this.loadPeerList();
       await this.purgeUnlistedOnce();
     });
@@ -1303,24 +1287,13 @@ export class GunPeerObject {
     return this.kvPut("peerList", this.peerList);
   }
 
-  async loadThroughput() {
-    const stored = await this.kvGet("throughput");
-    this.throughput = {
-      samples: Array.isArray(stored?.samples) ? stored.samples : [],
-      lastMessages: stored?.lastMessages ?? this.stats.messagesProcessed,
-      lastBytes: stored?.lastBytes ?? this.stats.bytesTransferred,
-      lastSampleTime: stored?.lastSampleTime ?? 0,
-    };
-    this.throughput.samples = pruneThroughputSamples(this.throughput.samples, Date.now());
-  }
-
   async alarm() {
     await this.ready();
     if (!this.storageHealth.ready) {
       // Storage is blocked; the next successful init re-schedules.
       return;
     }
-    // ponytail: mesh upkeep + housekeeping only; throughput samples come from /api/stats.
+    // ponytail: mesh upkeep + housekeeping only.
     await this.runHousekeeping();
     await this.persistBudget(true);
     if (this.peerList?.length) {
@@ -1329,38 +1302,48 @@ export class GunPeerObject {
     await this.scheduleAlarm({ fromAlarm: true });
   }
 
-  recordThroughputSample(now = Date.now()) {
-    const tp = this.throughput;
-    if (!tp.lastSampleTime) {
-      tp.lastMessages = this.stats.messagesProcessed;
-      tp.lastBytes = this.stats.bytesTransferred;
-      tp.lastSampleTime = now;
+  /**
+   * Message totals. A hibernating object loses its memory between messages, so each
+   * socket counts its own traffic in its attachment, which survives hibernation.
+   */
+  countTraffic(ws, bytes) {
+    const attachment = readAttachment(ws);
+    if (attachment) {
+      attachment.msgs = (attachment.msgs || 0) + 1;
+      attachment.bytes = (attachment.bytes || 0) + bytes;
+      ws.serializeAttachment(attachment);
       return;
     }
+    this.stats.messagesProcessed += 1;
+    this.stats.bytesTransferred += bytes;
+  }
 
-    const elapsed = now - tp.lastSampleTime;
-    if (elapsed > THROUGHPUT_GAP_MS) {
-      tp.lastMessages = this.stats.messagesProcessed;
-      tp.lastBytes = this.stats.bytesTransferred;
-      tp.lastSampleTime = now;
-      tp.samples = pruneThroughputSamples(tp.samples, now);
+  /** Stored totals plus what the open sockets have counted. */
+  trafficTotals() {
+    let messages = this.stats.messagesProcessed;
+    let bytes = this.stats.bytesTransferred;
+    for (const ws of this.state.getWebSockets()) {
+      const attachment = readAttachment(ws);
+      messages += attachment?.msgs || 0;
+      bytes += attachment?.bytes || 0;
+    }
+    return { messages, bytes };
+  }
+
+  /** A closing socket's counts move into the stored totals. */
+  async foldTraffic(ws) {
+    const attachment = readAttachment(ws);
+    if (!attachment?.msgs && !attachment?.bytes) {
       return;
     }
-
-    if (elapsed < THROUGHPUT_SAMPLE_MS * 0.9) {
-      return;
+    this.stats.messagesProcessed += attachment.msgs || 0;
+    this.stats.bytesTransferred += attachment.bytes || 0;
+    try {
+      ws.serializeAttachment({ ...attachment, msgs: 0, bytes: 0 });
+    } catch {
+      // closed sockets may refuse; they leave getWebSockets() anyway
     }
-
-    const seconds = elapsed / 1000;
-    tp.samples.push({
-      t: now,
-      msg: (this.stats.messagesProcessed - tp.lastMessages) / seconds,
-      byte: (this.stats.bytesTransferred - tp.lastBytes) / seconds,
-    });
-    tp.lastMessages = this.stats.messagesProcessed;
-    tp.lastBytes = this.stats.bytesTransferred;
-    tp.lastSampleTime = now;
-    tp.samples = pruneThroughputSamples(tp.samples, now);
+    await this.persistStats().catch((error) => this.noteStorageError(error));
   }
 
   async syncGraphNodeCountIfNeeded() {
@@ -1391,7 +1374,6 @@ export class GunPeerObject {
     }
 
     if (url.pathname === "/api/stats") {
-      this.recordThroughputSample();
       return json(this.statsPayload());
     }
 
@@ -1622,6 +1604,8 @@ export class GunPeerObject {
   }
 
   async webSocketClose(ws, code, reason) {
+    await this.ready();
+    await this.foldTraffic(ws);
     try {
       ws.close(code, reason);
     } catch {
@@ -1655,8 +1639,7 @@ export class GunPeerObject {
 
   async handleRawMessage(raw, sender) {
     const text = await messageToText(raw);
-    this.stats.messagesProcessed += 1;
-    this.stats.bytesTransferred += text.length;
+    this.countTraffic(sender, text.length);
 
     let payload;
     try {
@@ -2076,12 +2059,6 @@ export class GunPeerObject {
       bytesTransferred: 0,
       graphNodes: 0,
     };
-    this.throughput = {
-      samples: [],
-      lastMessages: 0,
-      lastBytes: 0,
-      lastSampleTime: 0,
-    };
     this.peerList = [];
     await this.persistStats();
     await this.persistPeerList();
@@ -2098,7 +2075,6 @@ export class GunPeerObject {
   async e2eSeed() {
     await this.kvPut("peerList", [{ id: "p1", url: "https://example.com/gun" }]);
     await this.loadPeerList();
-    this.throughput.samples = [{ t: Date.now(), msg: 1, byte: 2 }];
     await this.scheduleAlarm();
     return { ok: true };
   }
@@ -2125,7 +2101,6 @@ export class GunPeerObject {
     return {
       stats: await this.kvGet("stats"),
       peerList: await this.kvGet("peerList"),
-      throughput: this.throughput,
       alarm: await this.state.storage.getAlarm(),
       budget: await this.kvGet(BUDGET_KEY),
       housekeeping: await this.kvGet(HOUSEKEEPING_KEY),
@@ -2702,6 +2677,7 @@ export class GunPeerObject {
     const hours = Math.floor(minutes / 60);
     const days = Math.floor(hours / 24);
     const live = this.state.getWebSockets().length;
+    const traffic = this.trafficTotals();
     const bytesUsed = this.state.storage.sql?.databaseSize ?? null;
 
     return {
@@ -2720,13 +2696,8 @@ export class GunPeerObject {
         activePeers: live,
       },
       performance: {
-        messagesProcessed: this.stats.messagesProcessed,
-        bytesTransferred: this.stats.bytesTransferred,
-      },
-      throughput: {
-        windowMs: THROUGHPUT_WINDOW_MS,
-        maxPoints: THROUGHPUT_MAX_POINTS,
-        samples: this.throughput?.samples ?? [],
+        messagesProcessed: traffic.messages,
+        bytesTransferred: traffic.bytes,
       },
       storage: {
         backend: detectStorageBackend(this.state.storage),
@@ -3133,6 +3104,15 @@ export {
   isTimestampMapNode,
 };
 
+/** A hibernatable socket's attachment, or null for outbound mesh sockets. */
+function readAttachment(ws) {
+  try {
+    return ws?.deserializeAttachment?.() || null;
+  } catch {
+    return null;
+  }
+}
+
 async function messageToText(raw) {
   if (typeof raw === "string") {
     return raw;
@@ -3161,20 +3141,8 @@ function safeSend(socket, message) {
   }
 }
 
-// ponytail: self-check throughput pruning (worker bundle only; skip when imported by vitest in node)
+// ponytail: self-checks (worker bundle only; skip when imported by vitest in node)
 if (typeof WebSocketPair !== "undefined" && typeof console !== "undefined" && console.assert) {
-  const pruned = pruneThroughputSamples(
-    [
-      { t: 0, msg: 1, byte: 1 },
-      { t: 50_000, msg: 2, byte: 2 },
-      { t: 70_000, msg: 3, byte: 3 },
-    ],
-    52_000,
-    5_000,
-  );
-  console.assert(pruned.length === 1 && pruned[0].t === 50_000, "throughput prune keeps in-window samples");
-  console.assert(THROUGHPUT_SAMPLE_MS === 5000, "stats-driven sample interval");
-  console.assert(THROUGHPUT_WINDOW_MS === 300_000, "60 samples × 5s = 5min window");
   console.assert(MESH_ALARM_MS === 300_000, "mesh maintenance every 5min");
   console.assert(isBlockedHost("127.0.0.1"), "blocks loopback");
   console.assert(isBlockedHost("10.0.0.5"), "blocks private ip");
