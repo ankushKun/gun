@@ -1,6 +1,8 @@
 import { groupInspectorFields } from "./graph-inspector.js";
 
 const MAX_NODES = 220;
+// Opening hubs grows the view past the first load; a patch beyond this reloads instead.
+const MAX_VIEW_NODES = 1500;
 const LIST_LIMIT = 500;
 // ponytail: live puts patch only the changed souls; full reloads are a slow visible-only safety net.
 const FULL_REFRESH_MS = 5 * 60 * 1000;
@@ -73,6 +75,8 @@ const state = {
     loading: false,
     ready: false,
     expanded: new Set(),
+    // Hubs whose children were all fetched: what is still missing is deleted, not unloaded.
+    complete: new Set(),
 };
 
 const view = { x: 0, y: 0, scale: 1, baseScale: 1 };
@@ -213,9 +217,12 @@ const edgeShown = (edge) => !edge.source.hidden && !edge.target.hidden;
 function applyCollapse(graph) {
     const outgoing = new Set();
     const parents = new Map();
+    const children = new Map();
     for (const edge of graph.edges) {
         if (edge.exiting) continue;
         outgoing.add(edge.from);
+        if (!children.has(edge.from)) children.set(edge.from, new Set());
+        children.get(edge.from).add(edge.to);
         if (edge.from === edge.to) continue;
         if (!parents.has(edge.to)) parents.set(edge.to, new Set());
         parents.get(edge.to).add(edge.from);
@@ -223,7 +230,9 @@ function applyCollapse(graph) {
     const fans = new Map();
     for (const node of graph.nodes) {
         node.hidden = false;
-        node.leaf = !outgoing.has(node.soul);
+        // `refs` counts every child the peer holds; the tree view loads only some of them.
+        node.unloaded = state.complete.has(node.soul) ? 0 : Math.max(0, (node.refs || 0) - (children.get(node.soul)?.size || 0));
+        node.leaf = !outgoing.has(node.soul) && !node.unloaded;
         node.fan = 0;
         node.collapsed = 0;
         const from = parents.get(node.soul);
@@ -250,13 +259,41 @@ function toggleFan(hub, open = !state.expanded.has(hub.soul)) {
     else state.expanded.delete(hub.soul);
     const wasHidden = new Set(state.graph.nodes.filter((node) => node.hidden).map((node) => node.soul));
     applyCollapse(state.graph);
-    const appearing = state.graph.nodes.filter((node) => wasHidden.has(node.soul) && !node.hidden);
-    appearing.forEach((node, index) => {
-        const angle = (index / appearing.length) * Math.PI * 2;
+    fanOut(hub, state.graph.nodes.filter((node) => wasHidden.has(node.soul) && !node.hidden));
+    restartSimulation(1);
+}
+
+/** Children start in a ring around their hub rather than wherever the layout put them. */
+function fanOut(hub, nodes) {
+    nodes.forEach((node, index) => {
+        const angle = (index / nodes.length) * Math.PI * 2;
         const ring = hub.radius + 30 + (hash(node.soul) % 20);
         Object.assign(node, { x: hub.x + Math.cos(angle) * ring, y: hub.y + Math.sin(angle) * ring, vx: 0, vy: 0, opacity: 0 });
     });
+}
+
+/** Fetches the children the tree view left out, and opens the hub on them. */
+async function loadChildren(hub) {
+    let patch;
+    try {
+        patch = await api(`/api/graph/subgraph?roots=${encodeURIComponent(hub.soul)}&depth=1&maxNodes=500`);
+    } catch (error) {
+        renderStatus(error.message);
+        return;
+    }
+    const merged = mergeLivePatch(state.graph, state.rows, patch, [hub.soul]);
+    if (!merged) {
+        renderStatus(`too many nodes to open ${nodeLabel(hub)}`);
+        return;
+    }
+    const before = new Set(state.graph.nodes.map((node) => node.soul));
+    state.expanded.add(hub.soul);
+    state.complete.add(hub.soul);
+    state.graph = prepareGraph(merged, state.graph, true);
+    const center = state.graph.nodes.find((node) => node.soul === hub.soul) || hub;
+    fanOut(center, state.graph.nodes.filter((node) => !before.has(node.soul) && !node.hidden));
     restartSimulation(1);
+    renderStatus();
 }
 
 /** The hub a hidden node is folded into, if any. */
@@ -350,7 +387,7 @@ function rowOf(node) {
 /**
  * Fold a `roots=<dirty souls>&depth=0` subgraph into the current view.
  * Dirty souls missing from the patch were tombstoned or evicted, so they drop out.
- * Returns null when the result would exceed MAX_NODES (caller does a full reload).
+ * Returns null when the result would exceed MAX_VIEW_NODES (caller does a full reload).
  */
 function mergeLivePatch(graph, rows, patch, dirtySouls, allowNew = true) {
     const dirty = new Set(dirtySouls);
@@ -363,24 +400,36 @@ function mergeLivePatch(graph, rows, patch, dirtySouls, allowNew = true) {
         .filter((node) => !dirty.has(node.soul) || fresh.has(node.soul) || node.ghost)
         .map((node) => fresh.get(node.soul) || node);
     if (allowNew) {
-        for (const node of fresh.values()) if (!present.has(node.soul)) nodes.push(node);
+        // Only what something on screen links to, so the tree gains no orphans.
+        const linked = new Set(
+            [...graph.edges, ...(patch.edges || [])].filter((edge) => present.has(edge.from)).map((edge) => edge.to),
+        );
+        for (const node of fresh.values()) if (!present.has(node.soul) && linked.has(node.soul)) nodes.push(node);
     }
 
     const souls = new Set(nodes.map((node) => node.soul));
+    // Path edges (a branch the app never linked) come from the tree load, not from the node,
+    // so a patch of the parent keeps them.
     const edges = graph.edges
-        .filter((edge) => !edge.exiting && !dirty.has(edge.from) && souls.has(edge.from) && souls.has(edge.to))
-        .map(({ from, to, field }) => ({ from, to, field }));
+        .filter((edge) => !edge.exiting && (!dirty.has(edge.from) || edge.path) && souls.has(edge.from) && souls.has(edge.to))
+        .map(({ from, to, field, path }) => ({ from, to, field, ...(path ? { path } : {}) }));
+    const edgeKeys = new Set(edges.map((edge) => `${edge.from}\0${edge.field}\0${edge.to}`));
     for (const edge of patch.edges || []) {
         if (!souls.has(edge.from)) continue;
+        // A patch repeats the links of nodes it walked past; keep one of each.
+        const key = `${edge.from}\0${edge.field}\0${edge.to}`;
+        if (edgeKeys.has(key)) continue;
+        edgeKeys.add(key);
         if (!souls.has(edge.to)) {
-            const ghost = ghosts.get(edge.to);
+            // In the tree view a child that is not on screen is unloaded, not missing.
+            const ghost = allowNew ? null : ghosts.get(edge.to);
             if (!ghost) continue;
             nodes.push(ghost);
             souls.add(edge.to);
         }
         edges.push(edge);
     }
-    if (nodes.length > MAX_NODES) return null;
+    if (nodes.length > MAX_VIEW_NODES) return null;
 
     const listed = new Set(rows.map((row) => row.soul));
     const nextRows = rows
@@ -694,7 +743,8 @@ function drawLabels(labels) {
     const placed = [];
     ctx.textAlign = "center";
     for (const { node, point, radius, rank, selected, alpha } of labels) {
-        const text = `${nodeLabel(node).slice(0, 34)}${node.collapsed ? ` · ${node.collapsed}` : ""}`;
+        const folded = node.collapsed + node.unloaded;
+        const text = `${nodeLabel(node).slice(0, 34)}${folded ? ` · ${folded}` : ""}`;
         ctx.font = `${selected ? "bold " : ""}10px monospace`;
         const w = ctx.measureText(text).width + 6;
         const box = { x: point.x - w / 2, y: point.y + radius + 4, w, h: 13 };
@@ -779,8 +829,10 @@ function bindCanvas() {
     const release = (event) => {
         const backgroundClick = event.type === "pointerup" && panning && pointer && !pointer.moved;
         if (dragging && pointer && !pointer.moved) {
-            // A folded hub opens on click; clicking it again once selected folds it back.
-            if (dragging.collapsed || (dragging.fan && state.selected === dragging.soul)) toggleFan(dragging);
+            // A folded hub opens on click (loading any children the tree left out);
+            // clicking it again once selected folds it back.
+            if (dragging.unloaded) loadChildren(dragging);
+            else if (dragging.collapsed || (dragging.fan && state.selected === dragging.soul)) toggleFan(dragging);
             selectNode(dragging.soul);
         }
         dragging = null;
@@ -1342,7 +1394,8 @@ async function loadGraph({ fit = false, quiet = false } = {}) {
         const q = state.query;
         const depth = q ? 1 : 0;
         const qParam = q ? `&q=${encodeURIComponent(q)}` : "";
-        const graphPath = `/api/graph/subgraph?maxNodes=${MAX_NODES}&depth=${depth}&list=${LIST_LIMIT}${qParam}`;
+        // Without a search, the view is the tree from each active root down.
+        const graphPath = `/api/graph/subgraph?maxNodes=${MAX_NODES}&depth=${depth}&list=${LIST_LIMIT}${q ? qParam : "&tree=1"}`;
         // A full load covers anything queued for a live patch.
         pendingLiveSouls.clear();
         const liveOpen = liveSocket?.readyState === WebSocket.OPEN;
@@ -1357,8 +1410,12 @@ async function loadGraph({ fit = false, quiet = false } = {}) {
         lastFullLoad = Date.now();
         state.rows = souls.souls || [];
         const selectedExists = !state.selected || graph.nodes.some((node) => node.soul === state.selected);
+        // A fresh load brings back only the newest children, so opened hubs refetch below.
+        state.complete.clear();
         state.graph = prepareGraph(graph, state.ready ? state.graph : undefined, state.ready);
         if (!state.ready) settleGraph(state.graph);
+        // Hubs the user opened stay open across reloads.
+        if (!q) for (const node of state.graph.nodes) if (node.unloaded && state.expanded.has(node.soul)) loadChildren(node);
         if (stats) {
             document.getElementById("peerStatus").textContent = stats.status || "online";
             document.getElementById("peerStatus").className = `explorer-peer ${stats.status === "online" ? "online" : ""}`;

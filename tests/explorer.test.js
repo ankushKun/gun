@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { gridStep, jsonDiffPaths, normalizePreviewJson, prepareGraph, settleGraph, typeOfValue } from "../public/explorer.js";
+import { gridStep, jsonDiffPaths, mergeLivePatch, normalizePreviewJson, prepareGraph, settleGraph, typeOfValue } from "../public/explorer.js";
 import { groupInspectorFields, isArrayShapedNode, isHistoryKey, objectToArray } from "../public/graph-inspector.js";
 
 describe("graph explorer data", () => {
@@ -102,5 +102,41 @@ describe("graph explorer data", () => {
     const historyGroups = groupInspectorFields(history);
     expect(historyGroups.map((group) => group.id)).toEqual(["head", "__history__"]);
     expect(historyGroups[1]).toMatchObject({ label: "state history (15)", collapsed: true, type: "object" });
+  });
+});
+
+describe("tree view folding", () => {
+  const leaves = (n) => Array.from({ length: n }, (_, i) => ({ soul: `s/strokes/${i}` }));
+  const links = (n) => Array.from({ length: n }, (_, i) => ({ from: "s/strokes", to: `s/strokes/${i}`, field: String(i) }));
+
+  it("folds a fan of leaves into its hub and counts the children it never loaded", () => {
+    const graph = prepareGraph({ nodes: [{ soul: "s/strokes", refs: 52 }, ...leaves(8)], edges: links(8) });
+    const hub = graph.nodes.find((node) => node.soul === "s/strokes");
+    expect(graph.nodes.filter((node) => node.hidden)).toHaveLength(8);
+    expect(hub.collapsed + hub.unloaded).toBe(52);
+  });
+
+  it("leaves a small family unfolded", () => {
+    const graph = prepareGraph({ nodes: [{ soul: "s/strokes", refs: 3 }, ...leaves(3)], edges: links(3) });
+    expect(graph.nodes.some((node) => node.hidden)).toBe(false);
+  });
+
+  it("keeps path edges through a patch of the parent, adds no orphans or tree ghosts, and dedupes links", () => {
+    const graph = prepareGraph({
+      nodes: [{ soul: "a", refs: 1 }, { soul: "a/b" }, { soul: "a/p" }],
+      edges: [{ from: "a", to: "a/b", field: "b" }, { from: "a", to: "a/p", field: "p", path: true }],
+    });
+    const patch = {
+      nodes: [{ soul: "a", refs: 2 }, { soul: "a/c" }, { soul: "x/orphan" }, { soul: "a/unloaded", ghost: true }],
+      edges: [
+        { from: "a", to: "a/b", field: "b" },
+        { from: "a", to: "a/c", field: "c" },
+        { from: "a", to: "a/unloaded", field: "u" },
+      ],
+    };
+    const merged = mergeLivePatch(graph, [], patch, ["a"]);
+    expect(merged.nodes.map((node) => node.soul).sort()).toEqual(["a", "a/b", "a/c", "a/p"]);
+    expect(merged.edges.filter((edge) => edge.to === "a/b")).toHaveLength(1);
+    expect(merged.edges).toContainEqual({ from: "a", to: "a/p", field: "p", path: true });
   });
 });
