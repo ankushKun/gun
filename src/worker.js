@@ -754,6 +754,9 @@ export class GunPeerObject {
     // the object (socket upgrades, HTTP); both feed the daily request budget.
     this.budget = { day: utcDay(), rowsRead: 0, rowsWritten: 0, frames: 0, requests: 0 };
     this.budgetLoaded = false;
+    // What storage holds for today; the rest of `budget` rides in a socket attachment.
+    this.budgetStored = { ...this.budget };
+    this.budgetCarrier = null;
     this.budgetDirty = { rows: 0, frames: 0, since: this.startTime };
     this.budgetPersisting = false;
     // Storage can be blocked by Cloudflare once a daily limit is crossed. Memory-only
@@ -822,6 +825,7 @@ export class GunPeerObject {
     const day = utcDay(now);
     if (day !== this.budget.day) {
       this.budget = { day, rowsRead: 0, rowsWritten: 0, frames: 0, requests: 0 };
+      this.budgetStored = { ...this.budget };
       this.budgetDirty = { rows: 1, frames: 0, since: now };
     }
   }
@@ -909,22 +913,32 @@ export class GunPeerObject {
   }
 
   async persistBudget(force = false) {
-    if (this.budgetPersisting || !this.budgetLoaded) {
+    if (!this.budgetLoaded) {
       return;
+    }
+    if (this.budgetPersisting) {
+      // A forced save must cover counts made after the one in flight took its snapshot.
+      if (!force) return;
+      await this.budgetPersisting;
+      return this.persistBudget(true);
     }
     if (!force && !this.budgetDirty.rows && !this.budgetDirty.frames) {
       return;
     }
-    this.budgetPersisting = true;
+    let done;
+    this.budgetPersisting = new Promise((resolve) => (done = resolve));
     try {
       this.budgetDirty = { rows: 0, frames: 0, since: Date.now() };
-      await this.kvPut(BUDGET_KEY, { ...this.budget });
+      const value = { ...this.budget };
+      await this.kvPut(BUDGET_KEY, value);
+      this.budgetStored = value;
       // The put itself is one row; leaving it unpersisted avoids a persist loop.
       this.budgetDirty.rows = 0;
     } catch (error) {
       this.noteStorageError(error);
     } finally {
-      this.budgetPersisting = false;
+      this.budgetPersisting = null;
+      done();
     }
   }
 
@@ -934,14 +948,53 @@ export class GunPeerObject {
     }
     const stored = await this.kvGet(BUDGET_KEY);
     this.rollBudgetDay();
-    if (stored && stored.day === this.budget.day) {
-      // Rows counted during this wake (before the load) stay on top of the stored total.
-      this.budget.rowsRead += stored.rowsRead || 0;
-      this.budget.rowsWritten += stored.rowsWritten || 0;
-      this.budget.frames = (this.budget.frames || 0) + (stored.frames || 0);
-      this.budget.requests = (this.budget.requests || 0) + (stored.requests || 0);
+    const day = this.budget.day;
+    const base = stored?.day === day ? stored : { day };
+    this.budgetStored = { day, ...pickBudgetCounts(base) };
+    // Rows counted during this wake (before the load) stay on top of the stored total,
+    // and so do the counts earlier wakes left in a socket's attachment.
+    addBudgetCounts(this.budget, base);
+    this.budgetCarrier = null;
+    for (const ws of this.state.getWebSockets()) {
+      const pending = readAttachment(ws)?.budget;
+      if (pending?.day !== day) continue;
+      addBudgetCounts(this.budget, pending);
+      this.budgetCarrier = ws;
     }
     this.budgetLoaded = true;
+  }
+
+  /**
+   * Hibernation drops the object's memory between messages, and saving the budget every
+   * wake would cost a written row per message. So what is not stored yet rides in one open
+   * socket's attachment (free, and it survives hibernation) until the next save; the next
+   * wake adds it back. With no socket open, the wake saves it instead.
+   */
+  async stashBudget(closing = null) {
+    if (!this.budgetLoaded) {
+      return;
+    }
+    this.rollBudgetDay();
+    const pending = { day: this.budget.day };
+    let any = false;
+    for (const key of BUDGET_COUNTS) {
+      pending[key] = (this.budget[key] || 0) - (this.budgetStored[key] || 0);
+      any ||= pending[key] > 0;
+    }
+    // 1 is OPEN; the Workers runtime names it READY_STATE_OPEN, not OPEN.
+    const open = (ws) => ws && ws !== closing && ws.readyState === 1;
+    const previous = this.budgetCarrier;
+    const carrier = !any ? null : open(previous) ? previous : this.state.getWebSockets().find(open) || null;
+    if (any && !carrier) {
+      await this.persistBudget(true);
+    }
+    if (previous && previous !== carrier) {
+      setAttachmentField(previous, "budget", undefined);
+    }
+    if (carrier) {
+      setAttachmentField(carrier, "budget", pending);
+    }
+    this.budgetCarrier = carrier;
   }
 
   /** Run `fn` with its rows attributed to `category` in the since-wake usage breakdown. */
@@ -1293,6 +1346,14 @@ export class GunPeerObject {
   }
 
   async alarm() {
+    try {
+      await this.runAlarm();
+    } finally {
+      await this.stashBudget();
+    }
+  }
+
+  async runAlarm() {
     await this.ready();
     if (!this.storageHealth.ready) {
       // Storage is blocked; the next successful init re-schedules.
@@ -1364,7 +1425,16 @@ export class GunPeerObject {
     }
   }
 
+  // Every entry point ends by stashing the budget, since the object may hibernate right after.
   async fetch(request) {
+    try {
+      return await this.handleFetch(request);
+    } finally {
+      await this.stashBudget();
+    }
+  }
+
+  async handleFetch(request) {
     await this.ready();
     this.dropUnlistedSockets();
     // Socket upgrades and HTTP calls are one Durable Object request each.
@@ -1466,6 +1536,9 @@ export class GunPeerObject {
       }
       if (url.pathname === "/api/e2e/migrate" && request.method === "POST") {
         return json(await this.e2eMigrate(url));
+      }
+      if (url.pathname === "/api/e2e/wake" && request.method === "POST") {
+        return json(await this.e2eWake());
       }
       if (url.pathname === "/api/e2e/budget" && request.method === "POST") {
         return json(await this.e2eSetBudget(request));
@@ -1583,6 +1656,14 @@ export class GunPeerObject {
   }
 
   async webSocketMessage(ws, message) {
+    try {
+      await this.handleSocketMessage(ws, message);
+    } finally {
+      await this.stashBudget();
+    }
+  }
+
+  async handleSocketMessage(ws, message) {
     await this.ready();
     this.dropUnlistedSockets();
     let attachment = {};
@@ -1616,6 +1697,7 @@ export class GunPeerObject {
     } catch {
       // already closed
     }
+    await this.stashBudget(ws);
   }
 
   async webSocketError(ws) {
@@ -1624,6 +1706,7 @@ export class GunPeerObject {
     } catch {
       // already closed
     }
+    await this.stashBudget(ws);
   }
 
   async handleHttpMessage(request) {
@@ -1887,7 +1970,10 @@ export class GunPeerObject {
     const wait = delay ?? Math.max(0, Math.min(WRITE_BEHIND_IDLE_MS, this.dirtySince + WRITE_BEHIND_MAX_MS - Date.now()));
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      this.flushDirty().catch(() => {});
+      // Runs outside any handler, so it stashes the rows it wrote itself.
+      this.flushDirty()
+        .catch(() => {})
+        .then(() => this.stashBudget());
     }, wait);
   }
 
@@ -2056,6 +2142,9 @@ export class GunPeerObject {
     this.budgetLoaded = true;
     this.loadStage = "ok";
     await this.kvPut(BUDGET_KEY, { ...this.budget });
+    this.budgetStored = { ...this.budget };
+    for (const ws of this.state.getWebSockets()) setAttachmentField(ws, "budget", undefined);
+    this.budgetCarrier = null;
     this.sqlUsage = { rowsRead: 0, rowsWritten: 0, since: Date.now(), byCategory: {} };
     this.startTime = Date.now();
     this.stats = {
@@ -2113,6 +2202,14 @@ export class GunPeerObject {
   }
 
   /** Test hook: pretend today's budget already stands at these counts. */
+  /** Test hook: forget the budget held in memory, as hibernation does, and load it again. */
+  async e2eWake() {
+    this.budget = { day: utcDay(), rowsRead: 0, rowsWritten: 0, frames: 0, requests: 0 };
+    this.budgetLoaded = false;
+    await this.loadBudget();
+    return { budget: this.budgetPayload() };
+  }
+
   async e2eSetBudget(request) {
     const body = await request.json().catch(() => ({}));
     this.budget = {
@@ -3182,6 +3279,33 @@ export {
   tryParseJsonValue,
   isTimestampMapNode,
 };
+
+const BUDGET_COUNTS = ["rowsRead", "rowsWritten", "frames", "requests"];
+
+function pickBudgetCounts(source) {
+  return Object.fromEntries(BUDGET_COUNTS.map((key) => [key, source?.[key] || 0]));
+}
+
+function addBudgetCounts(target, source) {
+  for (const key of BUDGET_COUNTS) {
+    target[key] = (target[key] || 0) + (source?.[key] || 0);
+  }
+}
+
+/** Set one attachment field; a closed socket may refuse, which only drops a hint. */
+function setAttachmentField(ws, key, value) {
+  const attachment = readAttachment(ws);
+  if (!attachment) {
+    return;
+  }
+  if (value === undefined) delete attachment[key];
+  else attachment[key] = value;
+  try {
+    ws.serializeAttachment(attachment);
+  } catch {
+    // closed
+  }
+}
 
 /** A hibernatable socket's attachment, or null for outbound mesh sockets. */
 function readAttachment(ws) {

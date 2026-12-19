@@ -106,9 +106,11 @@ describe("row-read helpers", () => {
       edges: [{ from: "c", to: "z", field: "link" }],
     };
     const merged = mergeLivePatch(graph, rows, patch, ["a", "b", "c"]);
-    expect(merged.nodes.map((node) => node.soul).sort()).toEqual(["a", "c", "z"]);
+    // The tree view adds only souls something on screen links to: "c" joins the
+    // sidebar's recent list but not the graph, and brings no ghost with it.
+    expect(merged.nodes.map((node) => node.soul).sort()).toEqual(["a"]);
     expect(merged.nodes.find((node) => node.soul === "a").label).toBe("A2");
-    expect(merged.edges).toEqual([{ from: "c", to: "z", field: "link" }]);
+    expect(merged.edges).toEqual([]);
     expect(merged.rows.map((row) => row.soul)).toEqual(["a", "c"]);
 
     const filtered = mergeLivePatch(graph, rows, patch, ["a", "c"], false);

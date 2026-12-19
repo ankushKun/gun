@@ -257,3 +257,31 @@ describe("traffic totals", () => {
     expect(stored).toBeGreaterThanOrEqual(before + 3);
   });
 });
+
+describe("budget across hibernation", () => {
+  it("keeps frames counted between saves when the object forgets its memory", async () => {
+    await helpers.resetPeerStorage();
+    const socket = await openSocket();
+    try {
+      const before = (await helpers.fetchStats()).storage.budget.requests.frames;
+      for (let i = 0; i < 5; i++) {
+        await rpc(socket, getMessage("budget/none"));
+      }
+      const woke = await e2ePost("/api/e2e/wake");
+      expect(woke.budget.requests.frames).toBe(before + 5);
+    } finally {
+      socket.ws.close();
+    }
+  });
+
+  it("keeps the counts of wakes with no socket open", async () => {
+    await helpers.resetPeerStorage();
+    await settle(300);
+    const before = (await helpers.fetchStats()).storage.budget;
+    await helpers.fetchStats();
+    await helpers.fetchStats();
+    const woke = await e2ePost("/api/e2e/wake");
+    expect(woke.budget.requests.requests).toBeGreaterThanOrEqual(before.requests.requests + 2);
+    expect(woke.budget.rowsRead).toBeGreaterThanOrEqual(before.rowsRead);
+  });
+});

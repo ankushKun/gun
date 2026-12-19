@@ -107,9 +107,14 @@ Rows those souls left in SQL before this change are swept 500 at a time, every
 Workers Free allows 5M `rows_read` and 100k `rows_written` per UTC day across
 the account's SQLite-backed Durable Objects, and blocks **every** storage call
 once a limit is crossed (that took the whole relay down on 2026-10-13). The
-object counts the rows it spends (SQL cursors and KV calls alike), persists the
-count in chunks, and sheds load in stages, measured against whichever limit is
-closer:
+object counts the rows it spends (SQL cursors and KV calls alike) and sheds load
+in stages, measured against whichever limit is closer. It hibernates between
+messages and loses its memory, so counts not yet stored ride in one open
+socket's attachment (free, and it survives hibernation) and the next wake adds
+them back; the count is stored in chunks, and a wake with no socket open stores
+it before it ends.
+
+
 
 | used | stage | effect |
 | --- | --- | --- |
