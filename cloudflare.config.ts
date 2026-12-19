@@ -42,7 +42,7 @@ export default defineConfig(({ mode }) => {
 					? {}
 					: {
 							ALLOWED_ORIGINS: bindings.text("*"),
-							// ankush.one's souls are never evicted, and other writes pause first.
+							// ankushkun.com's souls are never evicted, and other writes pause first.
 							PROTECTED_PREFIXES: bindings.text("ankush-one"),
 						}),
 				// Free tier daily SQLite row limits; the object sheds load in stages before them.

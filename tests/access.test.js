@@ -11,7 +11,7 @@ import {
   OWN_PEER_HINT,
 } from "../src/worker.js";
 
-const ORIGINS = "https://ankush.one,https://www.ankush.one,https://gun.ankush.one";
+const ORIGINS = "https://ankushkun.com,https://www.ankushkun.com,https://gun.ankush.one";
 
 function req(url, headers = {}) {
   return new Request(url, { headers });
@@ -44,7 +44,7 @@ describe("peer allowlist", () => {
   it("accepts the site and the explorer, and refuses everyone else", () => {
     const allowed = parseCsvList(ORIGINS);
     const env = { ALLOWED_ORIGINS: ORIGINS };
-    expect(originAllowed(req("https://gun.ankush.one/gun", { origin: "https://ankush.one" }), allowed)).toBe(true);
+    expect(originAllowed(req("https://gun.ankush.one/gun", { origin: "https://ankushkun.com" }), allowed)).toBe(true);
     expect(originAllowed(req("https://gun.ankush.one/gun", { origin: "https://gun.ankush.one" }), allowed)).toBe(true);
     expect(requestAllowed(req("https://gun.ankush.one/gun", { origin: "https://school.example" }), env)).toBe(false);
     expect(requestAllowed(req("https://gun.ankush.one/gun"), env)).toBe(false);
