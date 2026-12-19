@@ -36,6 +36,7 @@ const GRAPH_SUBGRAPH_MAX_DEPTH = 2;
 // whole structure fits the node budget; the rest load when the node is opened.
 const GRAPH_TREE_CHILDREN = 8;
 const GRAPH_TREE_MAX_DEPTH = 32;
+const GRAPH_TREE_BRANCH_PASSES = 4;
 const GRAPH_FIELD_PREVIEW_LEN = 80;
 const GRAPH_INSPECTOR_COLLAPSE_AT = 12;
 const GRAPH_INSPECTOR_MAP_PREVIEW = 15;
@@ -2300,16 +2301,15 @@ export class GunPeerObject {
         ? { souls: [], truncated: false }
         : this.graphListSoulsByUpdated(Math.max(maxNodes, listLimit), prefix, query);
     }
-    if (tree) {
-      seedSouls = await this.treeSeeds(listed.souls, allowStorage);
-    } else if (!seedSouls.length) {
+    if (!tree && !seedSouls.length) {
       seedSouls = listed.souls.slice(0, maxNodes).map((row) => row.soul);
       truncated = listed.truncated || listed.souls.length > maxNodes;
     }
 
     const subgraph = tree
-      ? await this.buildSubgraph(seedSouls, GRAPH_TREE_MAX_DEPTH, maxNodes, allowStorage, GRAPH_TREE_CHILDREN)
+      ? await this.buildTree(listed.souls, maxNodes, allowStorage)
       : await this.buildSubgraph(seedSouls, depth, maxNodes, allowStorage);
+    delete subgraph.linked;
     if (truncated) {
       subgraph.truncated = true;
     }
@@ -2341,11 +2341,52 @@ export class GunPeerObject {
     return seeds;
   }
 
+  /**
+   * Tree view: the links down from each root. Apps often address a path directly
+   * (gun.get("a/b/c")) without linking it from its parent, so each recent soul the links
+   * missed has its nearest unlinked ancestor walked too, hung under its path parent.
+   */
+  async buildTree(rows, maxNodes, allowStorage) {
+    const walk = (seeds, budget) =>
+      this.buildSubgraph(seeds, GRAPH_TREE_MAX_DEPTH, budget, allowStorage, GRAPH_TREE_CHILDREN);
+    const graph = await walk(await this.treeSeeds(rows, allowStorage), maxNodes);
+    for (let pass = 0; pass < GRAPH_TREE_BRANCH_PASSES && graph.nodes.length < maxNodes; pass++) {
+      const have = new Set(graph.nodes.map((node) => node.soul));
+      const linked = new Set(graph.linked);
+      const branches = new Map();
+      for (const { soul } of rows) {
+        const parts = soul.split("/");
+        for (let i = 2; i <= parts.length; i++) {
+          const path = parts.slice(0, i).join("/");
+          if (have.has(path)) continue;
+          const parent = parts.slice(0, i - 1).join("/");
+          // A linked child is only unloaded (past the child limit), not a branch.
+          if (have.has(parent) && !linked.has(path)) branches.set(path, parent);
+          break;
+        }
+      }
+      if (!branches.size) break;
+      const more = await walk([...branches.keys()], maxNodes - graph.nodes.length);
+      const added = more.nodes.filter((node) => !have.has(node.soul));
+      if (!added.length) break;
+      graph.nodes.push(...added);
+      graph.edges.push(...more.edges);
+      graph.linked.push(...more.linked);
+      graph.truncated ||= more.truncated;
+      for (const node of added) {
+        const parent = branches.get(node.soul);
+        if (parent) graph.edges.push({ from: parent, to: node.soul, field: node.soul.slice(parent.length + 1) });
+      }
+    }
+    return graph;
+  }
+
   async buildSubgraph(seedSouls, maxDepth, maxNodes, allowStorage = true, childLimit = Infinity) {
     const nodesMap = new Map();
     const edges = [];
     const edgeKeys = new Set();
     const missingTargets = new Set();
+    const linked = new Set();
     let truncated = false;
 
     const visited = new Set();
@@ -2365,6 +2406,7 @@ export class GunPeerObject {
       visited.add(soul);
 
       const refs = extractGunRefs(node, soul);
+      for (const edge of refs) linked.add(edge.to);
       nodesMap.set(soul, {
         soul,
         label: nodeLabel(node, soul),
@@ -2424,6 +2466,7 @@ export class GunPeerObject {
       edges,
       truncated,
       missingTargets: [...missingTargets],
+      linked: [...linked],
     };
   }
 

@@ -156,6 +156,19 @@ describe("graph API", () => {
     expect(opened.nodes.filter((n) => n.soul.startsWith("site/apps/paint/"))).toHaveLength(12);
   });
 
+  it("hangs a branch the app addresses by path, but never links, under its path parent", async () => {
+    await helpers.resetPeerStorage();
+    const ts = Date.now();
+    await helpers.putGraphNodeCustom("site", { apps: { "#": "site/apps" } }, ts);
+    await helpers.putGraphNodeCustom("site/apps", { name: "apps" }, ts);
+    await helpers.putGraphNodeCustom("site/apps/profiles", { u1: { "#": "site/apps/profiles/u1" } }, ts + 1);
+    await helpers.putGraphNodeCustom("site/apps/profiles/u1", { mii: "x" }, ts + 2);
+
+    const tree = await helpers.fetchSubgraph({ tree: "1" });
+    expect(tree.nodes.map((n) => n.soul)).toEqual(expect.arrayContaining(["site", "site/apps", "site/apps/profiles", "site/apps/profiles/u1"]));
+    expect(tree.edges).toContainEqual(expect.objectContaining({ from: "site/apps", to: "site/apps/profiles", field: "profiles" }));
+  });
+
   it("falls back to a tree's recent souls when its root is not stored", async () => {
     await helpers.resetPeerStorage();
     await helpers.putGraphNodeCustom("loose/a/b", { v: 1 }, Date.now());
