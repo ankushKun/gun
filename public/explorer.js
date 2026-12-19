@@ -12,6 +12,11 @@ const LIVE_RECONNECT_MAX_MS = 60 * 1000;
 const NODE_RADIUS = 13;
 const PHYSICS_FLOOR = 0.3;
 const LABEL_GAP = 26;
+// A parent with this many leaf children draws as one hub until it is expanded.
+const FAN_MIN = 6;
+// Leaf labels show on their own only when zoomed this far past the fit.
+const LEAF_LABEL_ZOOM = 1.8;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function nodeMass(degree) {
     return 1 + Math.sqrt(degree) * 0.5;
@@ -67,6 +72,7 @@ const state = {
     query: "",
     loading: false,
     ready: false,
+    expanded: new Set(),
 };
 
 const view = { x: 0, y: 0, scale: 1, baseScale: 1 };
@@ -192,7 +198,71 @@ function hash(text) {
 }
 
 function nodeLabel(node) {
-    return node.label && node.label !== node.soul ? node.label : node.soul.split("/").pop() || node.soul;
+    const key = node.soul.split("/").pop() || node.soul;
+    // An id-shaped label (a stroke's author) repeats on everything that person wrote; the key does not.
+    return node.label && node.label !== node.soul && !UUID.test(node.label) ? node.label : key;
+}
+
+const shown = (node) => !node.hidden;
+const edgeShown = (edge) => !edge.source.hidden && !edge.target.hidden;
+
+/**
+ * Leaves (no links of their own, one parent) of a parent with FAN_MIN or more of them are
+ * hidden behind it until it is expanded. Nothing is hidden while searching.
+ */
+function applyCollapse(graph) {
+    const outgoing = new Set();
+    const parents = new Map();
+    for (const edge of graph.edges) {
+        if (edge.exiting) continue;
+        outgoing.add(edge.from);
+        if (edge.from === edge.to) continue;
+        if (!parents.has(edge.to)) parents.set(edge.to, new Set());
+        parents.get(edge.to).add(edge.from);
+    }
+    const fans = new Map();
+    for (const node of graph.nodes) {
+        node.hidden = false;
+        node.leaf = !outgoing.has(node.soul);
+        node.fan = 0;
+        node.collapsed = 0;
+        const from = parents.get(node.soul);
+        if (node.exiting || !node.leaf || from?.size !== 1) continue;
+        const [parent] = from;
+        if (!fans.has(parent)) fans.set(parent, []);
+        fans.get(parent).push(node);
+    }
+    const bySoul = new Map(graph.nodes.map((node) => [node.soul, node]));
+    for (const [parent, leaves] of fans) {
+        const hub = bySoul.get(parent);
+        if (!hub || leaves.length < FAN_MIN) continue;
+        hub.fan = leaves.length;
+        if (state.query || state.expanded.has(parent)) continue;
+        for (const leaf of leaves) leaf.hidden = true;
+        hub.collapsed = leaves.length;
+    }
+    return graph;
+}
+
+/** Expand or collapse a hub; children fan out from it rather than from where they last were. */
+function toggleFan(hub, open = !state.expanded.has(hub.soul)) {
+    if (open) state.expanded.add(hub.soul);
+    else state.expanded.delete(hub.soul);
+    const wasHidden = new Set(state.graph.nodes.filter((node) => node.hidden).map((node) => node.soul));
+    applyCollapse(state.graph);
+    const appearing = state.graph.nodes.filter((node) => wasHidden.has(node.soul) && !node.hidden);
+    appearing.forEach((node, index) => {
+        const angle = (index / appearing.length) * Math.PI * 2;
+        const ring = hub.radius + 30 + (hash(node.soul) % 20);
+        Object.assign(node, { x: hub.x + Math.cos(angle) * ring, y: hub.y + Math.sin(angle) * ring, vx: 0, vy: 0, opacity: 0 });
+    });
+    restartSimulation(1);
+}
+
+/** The hub a hidden node is folded into, if any. */
+function fanOf(soul) {
+    const edge = state.graph.edges.find((item) => item.to === soul && !item.exiting && item.source.fan);
+    return edge?.source || null;
 }
 
 function previewValue(value) {
@@ -270,7 +340,7 @@ function prepareGraph(data, previous = { nodes: [], edges: [] }, animateChanges 
         node.radius = nodeRadius(node.degree);
         node.mass = nodeMass(node.degree);
     }
-    return { nodes, edges, truncated: Boolean(data.truncated) };
+    return applyCollapse({ nodes, edges, truncated: Boolean(data.truncated) });
 }
 
 function rowOf(node) {
@@ -387,8 +457,10 @@ function tickPhysics(nodes, edges, strength, pinned) {
 }
 
 function settleGraph(graph, iterations = 220) {
+    const nodes = graph.nodes.filter(shown);
+    const edges = graph.edges.filter(edgeShown);
     for (let i = 0; i < iterations; i++) {
-        tickPhysics(graph.nodes, graph.edges, Math.max(0.1, 1 - i / iterations));
+        tickPhysics(nodes, edges, Math.max(0.1, 1 - i / iterations));
     }
     for (const node of graph.nodes) node.vx = node.vy = 0;
     return graph;
@@ -440,7 +512,7 @@ function simulate() {
         node.pulse = Math.max(0, (node.pulse || 0) - 0.008);
     }
     for (const edge of edges) edge.opacity = Math.max(0, Math.min(1, edge.opacity + (edge.exiting ? -0.02 : 0.028)));
-    tickPhysics(nodes, edges, alpha, dragging);
+    tickPhysics(nodes.filter(shown), edges.filter(edgeShown), alpha, dragging);
     draw();
     state.graph.nodes = nodes.filter((node) => !node.exiting || node.opacity > 0);
     state.graph.edges = edges.filter((edge) => !edge.exiting || edge.opacity > 0);
@@ -512,7 +584,9 @@ function drawArrow(edge, active, dim = 1) {
     ctx.closePath();
     ctx.fill();
 
-    if (showEdgeLabels(active) && distance > 55) {
+    // A field named after its target's key would only repeat the node's own label.
+    const repeatsTarget = edge.field === edge.target.soul.split("/").pop();
+    if (showEdgeLabels(active) && distance > 55 && !repeatsTarget) {
         ctx.globalAlpha = (active ? 1 : 0.65) * edge.opacity * dim;
         ctx.fillStyle = edge.exiting ? COLORS.removing : active ? COLORS.neighbor : COLORS.edgeIdle;
         ctx.font = "11px monospace";
@@ -557,12 +631,15 @@ function draw() {
         : null;
 
     for (const edge of state.graph.edges) {
+        if (!edgeShown(edge)) continue;
         const edgeActive = state.selected && (edge.from === state.selected || edge.to === state.selected);
         const edgeDim = focusing && !(active.has(edge.from) && active.has(edge.to)) ? 0.5 : 1;
         drawArrow(edge, edgeActive, edgeDim);
     }
 
+    const labels = [];
     for (const node of state.graph.nodes) {
+        if (node.hidden) continue;
         const point = screen(node);
         const selected = node.soul === state.selected;
         const neighbor = active.has(node.soul);
@@ -588,19 +665,50 @@ function draw() {
         ctx.stroke();
         ctx.setLineDash([]);
 
-        if (!node.exiting && showNodeLabels()) {
-            ctx.globalAlpha = (matched ? 1 : 0.2) * node.opacity * selectDim;
-            ctx.fillStyle = node.exiting ? COLORS.removing : selected ? COLORS.selected : COLORS.text;
-            ctx.font = `${selected ? "bold " : ""}10px monospace`;
-            ctx.textAlign = "center";
-            ctx.fillText(nodeLabel(node).slice(0, 34), point.x, point.y + radius + 14);
+        if (!node.exiting) {
+            const rank = labelRank(node, { selected, neighbor, matched: filtering && matched });
+            if (rank != null) labels.push({ node, point, radius, rank, selected, alpha: (matched ? 1 : 0.2) * node.opacity * selectDim });
         }
     }
+    drawLabels(labels);
     ctx.globalAlpha = 1;
 }
 
+/**
+ * Which labels to draw, most important first (lower rank wins): the selection and the
+ * hovered node always; then neighbours and search hits; then hubs and structure, biggest
+ * first; leaves only once zoomed well in. Null means no label.
+ */
+function labelRank(node, { selected, neighbor, matched }) {
+    if (selected) return 0;
+    if (node === hovered) return 1;
+    if (neighbor || matched) return 2;
+    if (!showNodeLabels()) return null;
+    if (!node.leaf) return 3 - Math.min(0.99, node.degree / 1000);
+    return view.scale >= labelBaseScale() * LEAF_LABEL_ZOOM ? 4 : null;
+}
+
+/** Draws labels in rank order and skips any that would overlap one already drawn. */
+function drawLabels(labels) {
+    labels.sort((a, b) => a.rank - b.rank);
+    const placed = [];
+    ctx.textAlign = "center";
+    for (const { node, point, radius, rank, selected, alpha } of labels) {
+        const text = `${nodeLabel(node).slice(0, 34)}${node.collapsed ? ` · ${node.collapsed}` : ""}`;
+        ctx.font = `${selected ? "bold " : ""}10px monospace`;
+        const w = ctx.measureText(text).width + 6;
+        const box = { x: point.x - w / 2, y: point.y + radius + 4, w, h: 13 };
+        const overlaps = placed.some((b) => box.x < b.x + b.w && b.x < box.x + box.w && box.y < b.y + b.h && b.y < box.y + box.h);
+        if (overlaps && rank > 1) continue;
+        placed.push(box);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = selected ? COLORS.selected : COLORS.text;
+        ctx.fillText(text, point.x, point.y + radius + 14);
+    }
+}
+
 function fitGraph() {
-    const nodes = state.graph.nodes;
+    const nodes = state.graph.nodes.filter((node) => !node.hidden && !node.exiting);
     if (!nodes.length) return;
     const minX = Math.min(...nodes.map((node) => node.x - node.radius));
     const maxX = Math.max(...nodes.map((node) => node.x + node.radius));
@@ -616,7 +724,7 @@ function fitGraph() {
 function hitNode(x, y) {
     for (let i = state.graph.nodes.length - 1; i >= 0; i--) {
         const node = state.graph.nodes[i];
-        if (node.exiting) continue;
+        if (node.exiting || node.hidden) continue;
         const point = screen(node);
         if (Math.hypot(point.x - x, point.y - y) <= Math.max(9, node.radius * view.scale + 4)) return node;
     }
@@ -670,7 +778,11 @@ function bindCanvas() {
     });
     const release = (event) => {
         const backgroundClick = event.type === "pointerup" && panning && pointer && !pointer.moved;
-        if (dragging && pointer && !pointer.moved) selectNode(dragging.soul);
+        if (dragging && pointer && !pointer.moved) {
+            // A folded hub opens on click; clicking it again once selected folds it back.
+            if (dragging.collapsed || (dragging.fan && state.selected === dragging.soul)) toggleFan(dragging);
+            selectNode(dragging.soul);
+        }
         dragging = null;
         panning = false;
         pointer = null;
@@ -1153,7 +1265,7 @@ function renderList() {
         button.className = "explorer-node-row";
         button.classList.toggle("selected", row.soul === state.selected);
         const label = document.createElement("strong");
-        label.textContent = row.label || row.soul;
+        label.textContent = nodeLabel(row);
         const soul = document.createElement("span");
         soul.textContent = row.soul;
         button.append(label, soul);
@@ -1192,6 +1304,11 @@ function renderStatus(message) {
 }
 
 async function selectNode(soul) {
+    // Picking a folded node from the list opens its hub so the node is on screen.
+    if (state.graph.nodes.find((node) => node.soul === soul)?.hidden) {
+        const hub = fanOf(soul);
+        if (hub) toggleFan(hub, true);
+    }
     state.selected = soul;
     state.inspector = null;
     renderList();
