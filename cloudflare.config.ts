@@ -19,7 +19,7 @@ export default defineConfig(({ mode }) => {
 			entrypoint: "src/worker.js",
 			workersDev: true,
 			previewUrls: true,
-			domains: test ? [] : ["gun.ankush.one"],
+			domains: test ? [] : ["gun.ankush.one", "gun.ankushkun.com", "gun.weeblet.com"],
 			observability: {
 				enabled: true,
 				// sampled so request patterns show up without spending the free plan's
